@@ -1868,6 +1868,12 @@ fn io_scope_cancel_and_wait_internal(new_io_scope_completions: Option<IoScopeCom
 
     // now we have to wait until all gathered completions are done.
     if let Some(mut gathered_completions) = gathered_completions {
+        // Fast path: everything the scope started already completed, so skip the ring enter.
+        retain_incomplete(&mut gathered_completions.completions, &mut task_state);
+        if gathered_completions.completions.is_empty() && gathered_completions.waits.is_empty() {
+            return;
+        }
+
         // 1. ensure all I/O is submitted
         task_state = crate::runtime::submit_and_complete_io_all(task_state, true);
 
@@ -2990,6 +2996,45 @@ mod test {
 
         assert!(task.is_complete());
         assert_eq!(task.await.unwrap(), 5);
+    }
+
+    /// Tests the io_scope exit fast path: every I/O the scope started has
+    /// completed, so the scope returns without entering the ring. I/O after
+    /// the scope must still work.
+    #[crate::test]
+    async fn test_io_scope_exit_after_completed_io() {
+        let event = AsyncEvent::new();
+        io_scope(async || {
+            for _ in 0..8 {
+                operations::nop().await.unwrap();
+            }
+            event.set();
+            assert_eq!(event.wait().await, Ok(()));
+        })
+        .await;
+
+        operations::nop().await.unwrap();
+        assert_eq!(operations::sleep(Duration::from_millis(1)).await, Ok(()));
+    }
+
+    /// Tests that completed I/O in a scope does not hide pending I/O from the
+    /// exit path: the pending sleep must still be canceled.
+    #[crate::test]
+    #[allow(clippy::async_yields_async)]
+    async fn test_io_scope_exit_cancels_pending_after_completed_io() {
+        let pending = io_scope(async move || {
+            operations::nop().await.unwrap();
+            let mut pending = operations::sleep(Duration::from_secs(3600));
+            futures::select! {
+                _ = pending => panic!("sleep should not return"),
+                default => {}
+            }
+            operations::nop().await.unwrap();
+            pending
+        })
+        .await;
+
+        assert_eq!(pending.await, Err(Errno::CANCELED));
     }
 
     #[crate::test]

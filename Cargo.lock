@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "kimojio"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "criterion",
  "futures",
@@ -474,14 +474,14 @@ dependencies = [
 
 [[package]]
 name = "kimojio-json"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "criterion",
 ]
 
 [[package]]
 name = "kimojio-macros"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "quote",
  "syn 3.0.9",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "kimojio-tls"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "foreign-types-shared",
  "openssl",

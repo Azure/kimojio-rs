@@ -75,3 +75,7 @@ harness = false
 [[bench]]
 name = "async_stream_bench"
 harness = false
+
+[[bench]]
+name = "io_scope"
+harness = false

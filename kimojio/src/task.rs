@@ -574,6 +574,7 @@ impl TaskState {
         self.fault = Some((operation, fault));
     }
 
+    #[inline(always)]
     pub fn get() -> TaskStateCellRef<'static> {
         let task_state = TASK_STATE.with(|task_state| task_state as *const TaskStateCell);
         // SAFETY: although thread locals are not actually static, we can

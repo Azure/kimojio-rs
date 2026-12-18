@@ -316,6 +316,10 @@ impl TraceBuffer {
 pub struct Ring(IoUring);
 
 impl Ring {
+    pub(crate) fn duplicate_fd(&self) -> Result<crate::OwnedFd, crate::Errno> {
+        rustix::io::fcntl_dupfd_cloexec(&self.0, 0)
+    }
+
     pub fn new(iopoll: bool) -> Self {
         let mut ring_builder = rustix_uring::IoUring::builder();
         if cfg!(feature = "setup_single_issuer") {
@@ -507,6 +511,8 @@ pub struct TaskState {
     // A list of Ready tasks that would like to run with CPU priority
     pub ready_task_list_cpu: VecDeque<Rc<Task>>,
 
+    pub(crate) remote_events: Option<Rc<crate::remote_event::RemoteEvents>>,
+
     pub(crate) completion_pool: VecDeque<Rc<Completion>>,
 
     // All tasks
@@ -556,6 +562,7 @@ impl TaskState {
             fill_ready_task_list_io: VecDeque::new(),
             ready_task_list_io: VecDeque::new(),
             ready_task_list_cpu: VecDeque::new(),
+            remote_events: None,
             completion_pool: VecDeque::new(),
             tasks: HandleTable::new(),
             completed_tasks: VecDeque::new(),
@@ -574,6 +581,7 @@ impl TaskState {
         self.fault = Some((operation, fault));
     }
 
+    #[inline(always)]
     pub fn get() -> TaskStateCellRef<'static> {
         let task_state = TASK_STATE.with(|task_state| task_state as *const TaskStateCell);
         // SAFETY: although thread locals are not actually static, we can

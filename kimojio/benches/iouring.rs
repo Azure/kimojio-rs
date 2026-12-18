@@ -225,7 +225,7 @@ pub fn benchmark(c: &mut Criterion) {
     });
 
     thread_local! {
-        static COUNTER: MutInPlaceCell<VecDeque<Rc<i32>>> = MutInPlaceCell::new(VecDeque::new());
+        static COUNTER: MutInPlaceCell<VecDeque<Rc<i32>>> = const { MutInPlaceCell::new(VecDeque::new()) };
     }
 
     COUNTER.with(|counter| {

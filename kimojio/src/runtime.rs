@@ -117,6 +117,20 @@ fn process_completions(
 
     let mut completions = 0;
     while let Some(cqe) = task_state.get_next_cqe(iopoll) {
+        match cqe.user_data().u64_() {
+            crate::remote_event::MSG_RING_TOKEN => {
+                // A remote message does not retire a locally submitted SQE.
+                cqe.result().expect("remote event message failed");
+                continue;
+            }
+            crate::remote_event::EVENTFD_TOKEN => {
+                cqe.result().expect("remote event poll failed");
+                task_state.remote_events.as_ref().unwrap().drain_eventfd();
+                completions += 1;
+                continue;
+            }
+            _ => {}
+        }
         completions += 1;
         // SAFETY: there was one Rc::into_raw when the SQE was successfully
         // submitted and there will be one resulting CQE where we reconstitute
@@ -241,7 +255,6 @@ pub(crate) fn submit_and_complete_io(
         let task_state = &mut *task_state;
         let stats = &task_state.stats;
         let in_flight_io_poll = stats.in_flight_io_poll.get();
-        let in_flight_io = stats.in_flight_io.get();
         let enter_stats_wait = &mut task_state.enter_stats_wait;
         let enter_stats = &mut task_state.enter_stats;
         let ring = &mut task_state.ring;
@@ -258,7 +271,15 @@ pub(crate) fn submit_and_complete_io(
             // in the kernel waiting IO completions. Instead, we want to pull new
             // completions out of the kernel and then process the ready tasks along
             // with the new completions and tasks woken up by those completions
-            let (want, enter_stats) = if busy_poll || iopoll || any_ready || in_flight_io_poll > 0 {
+            let (want, enter_stats) = if busy_poll
+                || iopoll
+                || any_ready
+                || in_flight_io_poll > 0
+                || task_state
+                    .remote_events
+                    .as_ref()
+                    .is_some_and(|events| !events.prepare_sleep(ring, stats))
+            {
                 (0, enter_stats)
             } else {
                 (1, enter_stats_wait)
@@ -278,7 +299,7 @@ pub(crate) fn submit_and_complete_io(
             let in_flight_io = if iopoll {
                 in_flight_io_poll
             } else {
-                in_flight_io
+                stats.in_flight_io.get()
             } - submissions;
 
             Some(RingEventTraceInfo {
@@ -291,6 +312,16 @@ pub(crate) fn submit_and_complete_io(
             })
         }
     };
+
+    if !iopoll
+        && let Some(events) = &task_state.remote_events
+        && let Some(dirty) = events.finish_enter()
+    {
+        let events = events.clone();
+        let cell = task_state.into_inner();
+        events.dispatch(dirty);
+        task_state = cell.borrow_mut();
+    }
 
     if let Some(tracing_info) = tracing_info {
         task_state = process_completions(task_state, tracing_info);

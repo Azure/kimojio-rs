@@ -1,0 +1,730 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use std::{
+    cell::{Cell, RefCell},
+    future::poll_fn,
+    num::{NonZeroU64, NonZeroUsize},
+    os::fd::AsRawFd,
+    rc::Rc,
+    sync::{
+        Arc, Weak,
+        atomic::{
+            AtomicU8, AtomicU64, AtomicUsize,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
+        },
+    },
+    task::{Poll, Waker},
+};
+
+use rustix::event::{EventfdFlags, eventfd};
+use rustix_uring::{opcode, types};
+
+use crate::{
+    ChannelError, Errno, HandleTable, Index, OwnedFd,
+    task::{TaskReadyState, TaskState},
+};
+
+/// Creates a coalescing event on the current Kimojio runtime.
+///
+/// Send the sender to other threads. Keep the receiver on this runtime.
+/// A notification means "check for work", not "one item arrived".
+/// If you use the event with a queue, publish work before you notify and
+/// drain the queue after each successful wait.
+///
+/// # Panics
+///
+/// Panics if the runtime cannot create its shared wakeup descriptor.
+///
+/// ```
+/// use kimojio::operations;
+///
+/// kimojio::run(0, async {
+///     let (sender, mut receiver) = operations::remote_event();
+///     let worker = std::thread::spawn(move || sender.notify());
+///     receiver.wait().await.unwrap();
+///     worker.join().unwrap().unwrap();
+/// }).unwrap().unwrap();
+/// ```
+pub fn remote_event() -> (RemoteEventSender, RemoteEventReceiver) {
+    let mut state = TaskState::get();
+    let state = &mut *state;
+    let events = state
+        .remote_events
+        .get_or_insert_with(|| Rc::new(RemoteEvents::new(WakeTarget::new(&state.ring))));
+    let mut registry = events.registry.borrow_mut();
+    let index = registry.slots.insert_fn(|index| Registration {
+        shared: Arc::new(SharedEvent {
+            flags: AtomicU8::new(0),
+            lane: ((index.get() - 1) % LANES) as u8,
+            senders: AtomicUsize::new(1),
+            wake: events.wake.clone(),
+        }),
+        waiter: Cell::new(None),
+    });
+    if (index.get() - 1) / LANES == registry.blocks.len() {
+        registry.blocks.push(Block::default());
+    }
+    let shared = &registry.slots.get(index).unwrap().shared;
+    (
+        RemoteEventSender(shared.clone()),
+        RemoteEventReceiver {
+            shared: shared.clone(),
+            events: Rc::downgrade(events),
+            index,
+        },
+    )
+}
+
+const NOTIFIED: u8 = 1;
+const RECEIVER_CLOSED: u8 = 2;
+const SENDERS_GONE: u8 = 4;
+
+struct SharedEvent {
+    flags: AtomicU8,
+    lane: u8,
+    senders: AtomicUsize,
+    wake: Arc<Wake>,
+}
+
+impl SharedEvent {
+    fn publish(&self, flag: u8) -> Result<(), ChannelError> {
+        let previous = self.flags.fetch_or(flag, AcqRel);
+        if previous & RECEIVER_CLOSED != 0 {
+            return Err(ChannelError::Closed);
+        }
+        if previous & NOTIFIED == 0 {
+            self.wake.signal(self.lane);
+        }
+        Ok(())
+    }
+}
+
+/// The cloneable, thread-safe sender of a [`remote_event`].
+pub struct RemoteEventSender(Arc<SharedEvent>);
+
+// The runtime also owns the event, but only sender handles keep the channel open.
+impl Clone for RemoteEventSender {
+    fn clone(&self) -> Self {
+        let shared = self.0.clone();
+        shared.senders.fetch_add(1, Relaxed);
+        Self(shared)
+    }
+}
+
+impl Drop for RemoteEventSender {
+    fn drop(&mut self) {
+        if self.0.senders.fetch_sub(1, AcqRel) == 1 {
+            let _ = self.0.publish(SENDERS_GONE);
+        }
+    }
+}
+
+impl RemoteEventSender {
+    /// Posts a notification without blocking or allocating.
+    ///
+    /// Multiple notifications can satisfy a single wait. Returns
+    /// [`ChannelError::Closed`] if the receiver or its runtime has closed.
+    pub fn notify(&self) -> Result<(), ChannelError> {
+        self.0.publish(NOTIFIED)
+    }
+
+    /// Returns whether the receiver or its runtime has closed.
+    pub fn is_closed(&self) -> bool {
+        self.0.flags.load(Acquire) & RECEIVER_CLOSED != 0
+    }
+}
+
+struct Registration {
+    shared: Arc<SharedEvent>,
+    waiter: Cell<Option<Waker>>,
+}
+
+// Each block maps LANES consecutive slots to the same wake bits. Only
+// blocks with a pending wait participate in dispatch.
+#[derive(Default)]
+struct Block {
+    waiting: u64,
+    position: usize,
+}
+
+#[derive(Default)]
+struct Registry {
+    slots: HandleTable<Registration>,
+    blocks: Vec<Block>,
+    active: Vec<usize>,
+    waiters: usize,
+    ready: Vec<Waker>,
+}
+
+impl Registry {
+    fn register(&mut self, index: Index, waker: Waker) -> Option<Waker> {
+        let slot = self.slots.get(index).unwrap();
+        if let Some(old) = slot.waiter.replace(Some(waker)) {
+            return Some(old);
+        }
+        let id = (index.get() - 1) / LANES;
+        let block = &mut self.blocks[id];
+        if block.waiting == 0 {
+            block.position = self.active.len();
+            self.active.push(id);
+        }
+        block.waiting |= 1 << slot.shared.lane;
+        self.waiters += 1;
+        self.ready.reserve(self.waiters);
+        None
+    }
+
+    fn unregister(&mut self, index: Index) -> Option<Waker> {
+        let slot = self.slots.get(index).unwrap();
+        let waker = slot.waiter.take()?;
+        self.waiters -= 1;
+        let block = &mut self.blocks[(index.get() - 1) / LANES];
+        block.waiting &= !(1 << slot.shared.lane);
+        if block.waiting == 0 {
+            let pos = block.position;
+            self.active.swap_remove(pos);
+            if let Some(&moved) = self.active.get(pos) {
+                self.blocks[moved].position = pos;
+            }
+        }
+        Some(waker)
+    }
+}
+
+/// The runtime-local receiver of a [`remote_event`].
+pub struct RemoteEventReceiver {
+    shared: Arc<SharedEvent>,
+    events: std::rc::Weak<RemoteEvents>,
+    index: Index,
+}
+
+impl RemoteEventReceiver {
+    fn take_notification(&self) -> Poll<Result<(), ChannelError>> {
+        let flags = self.shared.flags.load(Acquire);
+        if flags & RECEIVER_CLOSED != 0 {
+            Poll::Ready(Err(ChannelError::Closed))
+        } else if flags & NOTIFIED != 0 {
+            self.shared.flags.fetch_and(!NOTIFIED, AcqRel);
+            Poll::Ready(Ok(()))
+        } else if flags & SENDERS_GONE != 0 {
+            Poll::Ready(Err(ChannelError::Closed))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// Consumes one pending notification or waits for the next one.
+    ///
+    /// Dropping a pending wait preserves the notification, even after a wake.
+    /// After the last sender drops, a pending notification takes precedence
+    /// over [`ChannelError::Closed`]. Runtime shutdown closes the receiver.
+    pub async fn wait(&mut self) -> Result<(), ChannelError> {
+        let mut registered = scopeguard::guard(false, |registered| {
+            if registered && let Some(events) = self.events.upgrade() {
+                let _old = events.registry.borrow_mut().unregister(self.index);
+            }
+        });
+        poll_fn(|cx| {
+            if TaskState::get()
+                .current_task
+                .as_ref()
+                .is_some_and(|task| task.get_state() == TaskReadyState::Aborted)
+            {
+                panic!("Task aborted");
+            }
+            if let Poll::Ready(result) = self.take_notification() {
+                return Poll::Ready(result);
+            }
+            let Some(events) = self.events.upgrade() else {
+                return Poll::Ready(Err(ChannelError::Closed));
+            };
+            let waker = cx.waker().clone();
+            let _old = events.registry.borrow_mut().register(self.index, waker);
+            *registered = true;
+            // A custom waker can re-enter the runtime during clone.
+            self.take_notification()
+        })
+        .await
+    }
+}
+
+impl Drop for RemoteEventReceiver {
+    fn drop(&mut self) {
+        self.shared.flags.fetch_or(RECEIVER_CLOSED, Release);
+        if let Some(events) = self.events.upgrade() {
+            let mut registry = events.registry.borrow_mut();
+            // A forgotten wait can still be registered.
+            let old = registry.unregister(self.index);
+            registry.slots.remove(self.index);
+            drop(registry);
+            drop(old);
+        }
+    }
+}
+
+// A single atomic orders publication against the decision to block. Either
+// the runtime sees a ready bit before entering the kernel, or the first
+// sender sees SLEEPING alone and wakes the runtime.
+const LANES: usize = 63;
+const BUSY: u64 = 0;
+const SLEEPING: u64 = 1 << LANES;
+
+struct Wake {
+    state: AtomicU64,
+    target: Weak<WakeTarget>,
+}
+
+impl Wake {
+    fn signal(&self, lane: u8) {
+        if self.state.fetch_or(1 << lane, AcqRel) == SLEEPING {
+            // Pin the descriptor only while signaling, not for the sender's lifetime.
+            if let Some(target) = self.target.upgrade() {
+                target.signal();
+            }
+        }
+    }
+}
+
+// Ordinary user_data is an aligned Completion pointer or zero for a timeout.
+pub(crate) const MSG_RING_TOKEN: u64 = 1;
+pub(crate) const EVENTFD_TOKEN: u64 = 3;
+
+struct WakeTarget {
+    ring: Option<OwnedFd>,
+    event_fd: OwnedFd,
+}
+
+impl WakeTarget {
+    fn new(ring: &crate::task::Ring) -> Self {
+        let mut target = Self::eventfd_only();
+        // The MSG_RING opcode probe doesn't tell us whether a sender without
+        // its own ring can post a CQE. Send one harmless wake to find out.
+        if let Ok(fd) = ring.duplicate_fd()
+            && send_msg_ring(&fd).is_ok()
+        {
+            target.ring = Some(fd);
+        }
+        target
+    }
+
+    fn eventfd_only() -> Self {
+        Self {
+            ring: None,
+            event_fd: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+                .expect("cannot create remote event wakeup descriptor"),
+        }
+    }
+
+    fn signal(&self) {
+        // The runtime's probe can succeed even if the sender cannot use
+        // MSG_RING. This sender owns the wake; later notifications coalesce.
+        if let Some(fd) = &self.ring
+            && matches!(send_msg_ring(fd), Ok(()) | Err(Errno::OVERFLOW))
+        {
+            return;
+        }
+        loop {
+            match rustix::io::write(&self.event_fd, &1_u64.to_ne_bytes()) {
+                Ok(_) | Err(Errno::AGAIN) => return,
+                Err(Errno::INTR) => continue,
+                Err(error) => panic!("remote event wake failed: {error}"),
+            }
+        }
+    }
+}
+
+fn send_msg_ring(fd: &OwnedFd) -> Result<(), Errno> {
+    let entry =
+        opcode::MsgRingData::new(types::Fd(fd.as_raw_fd()), 0, MSG_RING_TOKEN.into(), None).build();
+    // SAFETY: This register operation requires -1, not a valid BorrowedFd.
+    // The kernel copies one 64-byte SQE synchronously. It contains no pointers
+    // and the target descriptor stays open until the call returns.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_io_uring_register,
+            -1_i32,
+            rustix::io_uring::IoringRegisterOp::RegisterSendMsgRing as u32,
+            &entry,
+            1_u32,
+        )
+    };
+    if result < 0 {
+        return Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap());
+    }
+    Ok(())
+}
+
+pub(crate) struct RemoteEvents {
+    wake: Arc<Wake>,
+    target: Arc<WakeTarget>,
+    registry: RefCell<Registry>,
+    armed: Cell<bool>,
+}
+
+impl RemoteEvents {
+    fn new(target: WakeTarget) -> Self {
+        let target = Arc::new(target);
+        Self {
+            wake: Arc::new(Wake {
+                state: AtomicU64::new(BUSY),
+                target: Arc::downgrade(&target),
+            }),
+            target,
+            registry: RefCell::new(Registry {
+                active: Vec::with_capacity(1),
+                ready: Vec::with_capacity(4),
+                ..Registry::default()
+            }),
+            armed: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn prepare_sleep(
+        &self,
+        ring: &mut crate::task::Ring,
+        stats: &crate::uring_stats::URingStats,
+    ) -> bool {
+        if self
+            .wake
+            .state
+            .compare_exchange(BUSY, SLEEPING, AcqRel, Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        // Keep the fallback armed across successful MSG_RING wakes.
+        if !self.armed.replace(true) {
+            let entry = opcode::PollAdd::new(
+                types::Fd(self.target.event_fd.as_raw_fd()),
+                libc::POLLIN as u32,
+            )
+            .build()
+            .user_data(EVENTFD_TOKEN);
+            #[allow(clippy::useless_conversion)]
+            ring.submit(&[entry.into()]);
+            stats.increment_in_flight_io(1);
+        }
+        true
+    }
+
+    pub(crate) fn drain_eventfd(&self) {
+        self.armed.set(false);
+        loop {
+            match rustix::io::read(&self.target.event_fd, &mut [0; 8]) {
+                Ok(_) | Err(Errno::AGAIN) => return,
+                Err(Errno::INTR) => continue,
+                Err(error) => panic!("remote event drain failed: {error}"),
+            }
+        }
+    }
+
+    // Withdraw sleep intent before running any wakers, including ordinary I/O.
+    pub(crate) fn finish_enter(&self) -> Option<NonZeroU64> {
+        let state = &self.wake.state;
+        if state.load(Acquire) == BUSY {
+            return None;
+        }
+        NonZeroU64::new(state.swap(BUSY, AcqRel) & !SLEEPING)
+    }
+
+    pub(crate) fn dispatch(&self, dirty: NonZeroU64) {
+        let mut registry = self.registry.borrow_mut();
+        let mut ready = std::mem::take(&mut registry.ready);
+        // Removing a block can move a later block into its position.
+        for pos in (0..registry.active.len()).rev() {
+            let id = registry.active[pos];
+            let mut bits = registry.blocks[id].waiting & dirty.get();
+            while bits != 0 {
+                let offset = id * LANES + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let index = Index::from(NonZeroUsize::new(offset + 1).unwrap());
+                // A wake bit can refer to a different block or a previous slot owner.
+                let slot = registry.slots.get(index).unwrap();
+                if slot.shared.flags.load(Acquire) & (NOTIFIED | SENDERS_GONE) != 0 {
+                    ready.push(registry.unregister(index).unwrap());
+                }
+            }
+        }
+        // Release the registry borrow before a waker can change registrations.
+        drop(registry);
+        for waker in ready.drain(..) {
+            waker.wake();
+        }
+        let mut registry = self.registry.borrow_mut();
+        if ready.capacity() > registry.ready.capacity() {
+            registry.ready = ready;
+        }
+    }
+}
+
+impl Drop for RemoteEvents {
+    fn drop(&mut self) {
+        for (_, slot) in self.registry.get_mut().slots.iter() {
+            slot.shared.flags.fetch_or(RECEIVER_CLOSED, Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{configuration::BusyPoll, operations};
+    use std::time::{Duration, Instant};
+
+    static_assertions::assert_impl_all!(RemoteEventSender: Send, Sync, Clone);
+    static_assertions::assert_not_impl_any!(RemoteEventReceiver: Send, Sync);
+
+    #[crate::test]
+    async fn colliding_notifications_only_wake_their_own_waiters() {
+        use std::task::{Context, Wake};
+
+        #[derive(Default)]
+        struct Counter(AtomicUsize);
+        impl Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+
+        let (senders, mut receivers): (Vec<_>, Vec<_>) =
+            (0..=2 * LANES).map(|_| remote_event()).unzip();
+        let mut waits = Vec::new();
+        let mut counters = Vec::new();
+        for rx in receivers.iter_mut().step_by(LANES) {
+            let count = Arc::new(Counter::default());
+            let waker = Waker::from(count.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut wait = Box::pin(rx.wait());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            counters.push(count);
+            waits.push(wait);
+        }
+
+        // Cancel the middle wait, moving the last block into its place.
+        drop(waits.remove(1));
+        senders[LANES].notify().unwrap();
+        senders[2 * LANES].notify().unwrap();
+        operations::yield_io().await;
+        assert_eq!(counters[0].0.load(Relaxed), 0);
+        assert_eq!(counters[1].0.load(Relaxed), 0);
+        assert_eq!(counters[2].0.load(Relaxed), 1);
+        waits.pop().unwrap().await.unwrap();
+        senders[0].notify().unwrap();
+        operations::yield_io().await;
+        assert_eq!(counters[0].0.load(Relaxed), 1);
+        drop(waits);
+        receivers[LANES].wait().await.unwrap();
+    }
+
+    #[crate::test]
+    async fn forgotten_wait_does_not_survive_slot_reuse() {
+        let (old, mut rx) = remote_event();
+        let mut wait = Box::pin(rx.wait());
+        assert!(futures::poll!(&mut wait).is_pending());
+        std::mem::forget(wait);
+        old.notify().unwrap();
+        drop(rx);
+        let (tx, mut rx) = remote_event();
+        assert_eq!(old.notify(), Err(ChannelError::Closed));
+        let last = tx.clone();
+        drop(tx);
+        let mut wait = Box::pin(rx.wait());
+        assert!(futures::poll!(&mut wait).is_pending());
+        operations::yield_io().await;
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(last);
+        assert_eq!(wait.await, Err(ChannelError::Closed));
+    }
+
+    #[crate::test]
+    async fn notifications_coalesce_and_survive_cancel_after_wake() {
+        let (tx, mut rx) = remote_event();
+        let mut first = Box::pin(rx.wait());
+        let mut registered = false;
+        poll_fn(|cx| {
+            if registered {
+                return Poll::Ready(());
+            }
+            assert!(first.as_mut().poll(cx).is_pending());
+            registered = true;
+            tx.notify().unwrap();
+            tx.clone().notify().unwrap();
+            Poll::Pending
+        })
+        .await;
+        drop(first);
+        assert_eq!(rx.wait().await, Ok(()));
+        let mut next = Box::pin(rx.wait());
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(next);
+        tx.notify().unwrap();
+        drop(tx);
+        assert_eq!(rx.wait().await, Ok(()));
+        assert_eq!(rx.wait().await, Err(ChannelError::Closed));
+    }
+
+    #[crate::test]
+    async fn closure_wakes_waiter_and_is_visible_to_clones() {
+        let (tx, rx) = remote_event();
+        let other = tx.clone();
+        drop(rx);
+        assert!(tx.is_closed());
+        assert_eq!(other.notify(), Err(ChannelError::Closed));
+
+        let (tx, mut rx) = remote_event();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            drop(tx);
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            operations::timeout_at(deadline, rx.wait()).await,
+            Ok(Err(ChannelError::Closed))
+        );
+        assert!(Instant::now() < deadline, "only the timeout woke the task");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn abort_completes_task_parked_on_remote_event() {
+        let configuration = crate::configuration::Configuration::new()
+            .set_exit_behavior(crate::configuration::ExitBehavior::WhenMainTaskCompletes);
+        let outcome = crate::run_with_configuration(
+            0,
+            async {
+                let (tx, mut rx) = remote_event();
+                let (started, ready) = futures::channel::oneshot::channel();
+                let task = operations::spawn_task(async move {
+                    started.send(()).unwrap();
+                    rx.wait().await
+                });
+                ready.await.unwrap();
+                task.abort();
+                let outcome =
+                    operations::timeout_at(Instant::now() + Duration::from_secs(1), task).await;
+                drop(tx);
+                outcome
+            },
+            configuration,
+        )
+        .unwrap()
+        .unwrap();
+
+        match outcome {
+            Ok(Err(crate::TaskHandleError::Panic(payload))) => {
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&"Task aborted"));
+            }
+            other => panic!("expected an aborted task to join, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn runtime_shutdown_disconnects_handles_that_outlive_it() {
+        let (tx, mut rx) = crate::run(0, async { remote_event() }).unwrap().unwrap();
+        assert!(tx.is_closed());
+        assert_eq!(tx.notify(), Err(ChannelError::Closed));
+        crate::run(0, async move {
+            assert_eq!(rx.wait().await, Err(ChannelError::Closed));
+        })
+        .unwrap()
+        .unwrap();
+    }
+
+    #[test]
+    fn busy_runtime_delivers_alongside_io() {
+        crate::run_test_with_handle(
+            "remote_busy",
+            async |_| {
+                let (a, mut first) = remote_event();
+                let (b, mut second) = remote_event();
+                let worker = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(5));
+                    b.notify().unwrap();
+                    a.notify().unwrap();
+                });
+                let (one, two, io) = futures::join!(first.wait(), second.wait(), operations::nop());
+                one.unwrap();
+                two.unwrap();
+                io.unwrap();
+                worker.join().unwrap();
+            },
+            false,
+            BusyPoll::Always,
+        );
+    }
+
+    #[crate::test]
+    async fn concurrent_producers_wake_independent_tasks() {
+        let mut tasks = Vec::new();
+        let mut workers = Vec::new();
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        for _ in 0..4 {
+            let (tx, mut rx) = remote_event();
+            tasks.push(operations::spawn_task(async move { rx.wait().await }));
+            let start = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                start.wait();
+                tx.notify().unwrap();
+            }));
+        }
+        operations::yield_io().await;
+        barrier.wait();
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    #[crate::test]
+    async fn repeated_sleep_transitions_do_not_lose_notifications() {
+        check_sleep_transitions().await;
+    }
+
+    #[crate::test]
+    async fn failed_msg_ring_wakes_via_eventfd() {
+        // A valid descriptor that is not a ring makes the sender's syscall fail.
+        let not_a_ring = eventfd(0, EventfdFlags::CLOEXEC).unwrap();
+        let target = WakeTarget {
+            ring: Some(not_a_ring),
+            ..WakeTarget::eventfd_only()
+        };
+        TaskState::get().remote_events = Some(Rc::new(RemoteEvents::new(target)));
+        check_sleep_transitions().await;
+    }
+
+    #[crate::test]
+    async fn eventfd_fallback_rearms_after_each_wake() {
+        TaskState::get().remote_events =
+            Some(Rc::new(RemoteEvents::new(WakeTarget::eventfd_only())));
+        check_sleep_transitions().await;
+    }
+
+    async fn check_sleep_transitions() {
+        let (tx, mut rx) = remote_event();
+        let (start, requests) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for i in requests {
+                if i % 32 == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                tx.notify().unwrap();
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        operations::timeout_at(deadline, async {
+            for i in 0..1024 {
+                start.send(i).unwrap();
+                rx.wait().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(Instant::now() < deadline, "only the timeout woke the task");
+        drop(start);
+        worker.join().unwrap();
+    }
+}

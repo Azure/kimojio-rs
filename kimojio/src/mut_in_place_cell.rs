@@ -81,7 +81,7 @@ impl<T: Debug> Debug for MutInPlaceCell<T> {
 
 impl<T> MutInPlaceCell<T> {
     /// Creates a new `MutInPlaceCell` containing the given value.
-    pub fn new(value: T) -> Self {
+    pub const fn new(value: T) -> Self {
         Self {
             cell: std::cell::UnsafeCell::new(value),
             recursion_check: recursion_check::RecursionCheck::new(),
@@ -118,7 +118,7 @@ mod recursion_check {
     pub struct RecursionCheck(std::cell::Cell<bool>);
 
     impl RecursionCheck {
-        pub fn new() -> Self {
+        pub const fn new() -> Self {
             Self(std::cell::Cell::new(false))
         }
         pub fn enter(&self) -> RecursionCheckGuard<'_> {
@@ -149,7 +149,7 @@ mod recursion_check {
     pub struct RecursionCheck;
 
     impl RecursionCheck {
-        pub fn new() -> Self {
+        pub const fn new() -> Self {
             Self
         }
         pub fn enter(&self) {}

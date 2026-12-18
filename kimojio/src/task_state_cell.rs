@@ -1,15 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! TaskStateCell is a special case of RefCell for the very specific case of
-//! TaskState.  To get good performance from the innermost loop of the
-//! uringruntime we can not afford the runtime refcounting of RefCell. This
-//! wrapper relies on the uringruntime code to very carefully make sure that
-//! the mutable borrow held by the main loop is suspended using into_inner
-//! any time that task code might need to mutably borrow task_state.
+//! `TaskStateCell` allows one mutable borrow of the thread-local `TaskState`
+//! at a time. The runtime releases its borrow before running user code that
+//! can re-enter the runtime.
 //!
-//! A remote sender can run during a destructor with TaskState already borrowed.
-//! Keep the borrow bit in release builds so it can fall back to eventfd.
+//! A destructor can still wake a task or notify another runtime while the
+//! state is borrowed. `try_borrow_mut` must detect this even in release
+//! builds so a local wake can be queued and a peer notification can fall
+//! back to eventfd without creating a second mutable reference.
 
 use std::ops::{Deref, DerefMut};
 

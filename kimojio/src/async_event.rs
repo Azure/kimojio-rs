@@ -21,6 +21,8 @@
 //! ```
 
 use crate::task::{Task, TaskState};
+use crate::task_ref::Waiter;
+use crate::task_state_cell::TaskStateCellRef;
 use crate::tracing::Events;
 use crate::{CanceledError, Index, MutInPlaceCell, TimeoutError, operations};
 use futures::future::FusedFuture;
@@ -30,7 +32,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -238,11 +240,9 @@ impl FusedFuture for WaitAsyncEventFuture<'_> {
     }
 }
 
-#[derive(Debug)]
 pub struct WaitData {
     pub activity_id: Uuid,
-    // when it is enqueued, there is a Waker
-    pub waker: MutInPlaceCell<Option<Waker>>,
+    waker: Cell<Option<Waiter>>,
     pub task_id: Index,
     pub canceled: Cell<bool>,
     pub tag: u32,
@@ -252,18 +252,18 @@ pub struct WaitData {
 intrusive_adapter!(pub WaitDataAdapter = Rc<WaitData>: WaitData { link => LinkedListLink });
 
 impl WaitData {
-    fn set_waker(&self, cx: &mut Context<'_>) {
-        self.waker.use_mut(|waker| {
-            *waker = Some(cx.waker().clone());
-        })
+    #[inline]
+    pub(crate) fn wake<'a>(&self, state: TaskStateCellRef<'a>) -> TaskStateCellRef<'a> {
+        match self.waker.take() {
+            Some(waiter) => waiter.wake(state),
+            None => state,
+        }
     }
 }
 
 pub trait WaitSource: Unpin {
     fn is_complete(&self) -> bool;
-    fn wake_all(&self);
-    fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32);
-    fn unregister(&self, wait_data: &Rc<WaitData>);
+    fn waiters(&self) -> &WaitList;
 }
 
 struct AsyncEventSource<'a> {
@@ -276,18 +276,8 @@ impl WaitSource for AsyncEventSource<'_> {
         self.event.state.get() == self.expected_state
     }
 
-    fn wake_all(&self) {
-        self.event.waiting_tasks.wake_all()
-    }
-
-    fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32) {
-        self.event
-            .waiting_tasks
-            .register(wait_data, task_id, activity_id, tag)
-    }
-
-    fn unregister(&self, wait_data: &Rc<WaitData>) {
-        self.event.waiting_tasks.unregister(wait_data);
+    fn waiters(&self) -> &WaitList {
+        &self.event.waiting_tasks
     }
 }
 
@@ -311,27 +301,15 @@ impl WaitList {
 
     fn wake_one(&self) -> bool {
         if let Some(task) = self.wait_data.use_mut(|wait_data| wait_data.pop_front()) {
-            {
-                // Scope task_state to within this block because the waker.wake()
-                // call will invoke the RawWakerVTable APIs that internally will
-                // call TaskState::get() which is illegal. Instead, keep bound the
-                // `TaskStateCellRef` lifetime to this block so it goes out of scope
-                // before the waker.wake() call.
-                let task_state = TaskState::get();
-                task_state.write_event(
-                    task.task_id,
-                    Events::AsyncWaitEnd {
-                        tag: task.tag,
-                        activity_id: task.activity_id,
-                    },
-                );
-            }
-
-            task.waker.use_mut(|waker| {
-                if let Some(waker) = waker {
-                    waker.wake_by_ref()
-                }
-            });
+            let task_state = TaskState::get();
+            task_state.write_event(
+                task.task_id,
+                Events::AsyncWaitEnd {
+                    tag: task.tag,
+                    activity_id: task.activity_id,
+                },
+            );
+            task.wake(task_state);
             true
         } else {
             false
@@ -342,13 +320,19 @@ impl WaitList {
         while self.wake_one() {}
     }
 
-    pub fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32) {
+    fn register(&self, wait_data: &Rc<WaitData>) {
         if !wait_data.link.is_linked() {
             self.wait_data.use_mut(|waiting_tasks| {
                 waiting_tasks.push_back(wait_data.clone());
             });
 
-            TaskState::get().write_event(task_id, Events::AsyncWaitStart { tag, activity_id });
+            TaskState::get().write_event(
+                wait_data.task_id,
+                Events::AsyncWaitStart {
+                    tag: wait_data.tag,
+                    activity_id: wait_data.activity_id,
+                },
+            );
         }
     }
 
@@ -390,18 +374,8 @@ impl WaitSource for TaskSource {
         self.task.lifecycle.is_complete()
     }
 
-    fn wake_all(&self) {
-        self.task.joining_tasks.wake_all()
-    }
-
-    fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32) {
-        self.task
-            .joining_tasks
-            .register(wait_data, task_id, activity_id, tag);
-    }
-
-    fn unregister(&self, wait_data: &Rc<WaitData>) {
-        self.task.joining_tasks.unregister(wait_data);
+    fn waiters(&self) -> &WaitList {
+        &self.task.joining_tasks
     }
 }
 
@@ -426,9 +400,9 @@ impl<Source: WaitSource> WaitFuture<Source> {
         if let Some(wait_data) = self.wait_data.take()
             && let Some(source) = &self.source
         {
-            source.unregister(&wait_data);
+            source.waiters().unregister(&wait_data);
             if source.is_complete() {
-                source.wake_all();
+                source.waiters().wake_all();
             }
         }
     }
@@ -446,43 +420,31 @@ impl<Source: WaitSource> Future for WaitFuture<Source> {
             return Poll::Ready(Err(CanceledError {}));
         }
 
-        // Note: do not keep TaskState around when possibly calling wake below.
-        let current_task = TaskState::get().get_current_task();
-
-        if let Some(source) = &self.source {
-            if source.is_complete() {
-                Poll::Ready(Ok(self.get_mut().source.take().unwrap()))
-            } else {
-                // Location for this future is pinned, can use source address as a tag
-                let tag = source as *const Source as u32;
-                if let Some(wait_data) = &self.wait_data {
-                    // reset waker in case future moved to another task
-                    wait_data.set_waker(cx);
-
-                    let task_id = wait_data.task_id;
-                    let activity_id = wait_data.activity_id;
-                    source.register(wait_data, task_id, activity_id, tag);
-                    current_task.register_wait(wait_data);
-                } else {
-                    let task_id = current_task.task_index;
-                    let activity_id = current_task.activity_id.get();
-                    let new_wait_data = Rc::new(WaitData {
-                        activity_id,
-                        waker: MutInPlaceCell::new(Some(cx.waker().clone())),
-                        task_id,
-                        canceled: Cell::new(false),
-                        tag,
-                        link: LinkedListLink::new(),
-                    });
-                    source.register(&new_wait_data, task_id, activity_id, tag);
-                    current_task.register_wait(&new_wait_data);
-                    self.get_mut().wait_data = Some(new_wait_data);
-                };
-                Poll::Pending
-            }
-        } else {
-            panic!("It is not valid to poll a completed task.")
+        let this = self.get_mut();
+        let source = this
+            .source
+            .as_ref()
+            .expect("It is not valid to poll a completed task.");
+        if source.is_complete() {
+            return Poll::Ready(Ok(this.source.take().unwrap()));
         }
+
+        let task = TaskState::get().get_current_task();
+        let wait = this.wait_data.get_or_insert_with(|| {
+            Rc::new(WaitData {
+                task_id: task.task_index,
+                activity_id: task.activity_id.get(),
+                tag: source as *const Source as u32,
+                waker: Cell::new(None),
+                canceled: Cell::new(false),
+                link: LinkedListLink::new(),
+            })
+        });
+        // The future can move between tasks while it remains registered.
+        wait.waker.set(Some(Waiter::new(&task, cx.waker())));
+        source.waiters().register(wait);
+        task.register_wait(wait);
+        Poll::Pending
     }
 }
 

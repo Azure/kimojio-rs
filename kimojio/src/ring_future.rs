@@ -175,7 +175,10 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
             CompletionState::Submitted { waker, .. } => !waker.will_wake(cx.waker()),
             _ => false,
         });
-        let mut replacement = needs_waker.then(|| cx.waker().clone());
+        let mut replacement = needs_waker.then(|| {
+            let task = TaskState::get().get_current_task();
+            crate::task_ref::Waiter::new(&task, cx.waker())
+        });
         let mut task_state = TaskState::get();
         let task_state_ref = &mut *task_state;
         let task = &task_state_ref.current_task;

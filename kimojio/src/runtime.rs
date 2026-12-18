@@ -10,7 +10,6 @@ use crate::{
     Completion, CompletionState, OwnedFd, RuntimeHandle,
     configuration::{BusyPoll, Configuration, ExitBehavior},
     task::{Task, TaskState},
-    task_ref::create_waker,
     task_state_cell::TaskStateCellRef,
     timer::Timer,
     tracing::Events,
@@ -38,8 +37,7 @@ fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateC
     // reborrow immediately after the poll call.
     let task_state_ref = task_state.into_inner();
 
-    let waker = create_waker(task.clone());
-    let mut context = std::task::Context::from_waker(&waker);
+    let mut context = std::task::Context::from_waker(&task.waker);
     let complete = task.lifecycle.poll(&mut context).is_ready();
 
     let mut task_state = if complete {
@@ -191,11 +189,7 @@ fn process_completions(
 
         task_state.return_completion(pool_handle);
 
-        // Drop and re-borrow task_state so that wake_by_ref has the option
-        // to access it via thread local storage.
-        let task_state_ref = task_state.into_inner();
-        waker.wake();
-        task_state = task_state_ref.borrow_mut();
+        task_state = waker.wake(task_state);
     }
 
     if iopoll {
@@ -631,6 +625,20 @@ mod test {
     }
 
     #[crate::test]
+    async fn completion_observer_does_not_retain_a_detached_result() {
+        let (sender, mut receiver) = operations::remote_event();
+        let task = operations::spawn_task(async move { sender });
+        let observer = task.wait();
+        drop(task);
+        operations::yield_io().await;
+        assert!(matches!(
+            futures::poll!(std::pin::pin!(receiver.wait())),
+            std::task::Poll::Ready(Err(_))
+        ));
+        observer.await.unwrap();
+    }
+
+    #[crate::test]
     async fn retained_waker_does_not_keep_detached_result_alive() {
         use std::cell::Cell;
 
@@ -1035,30 +1043,7 @@ mod test {
 
     #[crate::test]
     async fn test_shutdown_with_pending_borrowed_io() {
-        // Regression test for the panic at `current_task.as_ref().unwrap()`
-        // in RingFuture::Drop.
-        //
-        // The runtime exit path (block_on after the loop) takes ownership of
-        // the TaskState, drops it, and only then drops the per-thread tasks.
-        // During those drops `current_task` is None. If a Task being dropped
-        // owns a still-Submitted RingFuture borrowing user resources (e.g. a
-        // stack buffer), RingFuture::Drop reaches its
-        // pending_io_with_borrowed_resources branch and previously unwrapped
-        // a None current_task, panicking.
-        //
-        // Reproducing this requires two things at shutdown time:
-        //   1. The task actually drops (not held alive by a Waker→Rc<Task>
-        //      cycle from a Submitted Completion).
-        //   2. The task owns a Submitted RingFuture with borrowed resources.
-        //
-        // We satisfy (1) by suspending with `yield_io()` (no Rc<Task> in its
-        // wake path) and (2) by manually polling a `read` RingFuture with a
-        // no-op waker so the Completion never captures the task's real waker.
-
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::task::{Context, Waker};
-
+        // Shutdown must cancel the pending read before dropping its stack buffer.
         let ready = Rc::new(AsyncEvent::new());
         let _task = {
             let ready = ready.clone();
@@ -1067,31 +1052,14 @@ mod test {
                 let (read_fd, _write_fd) = crate::pipe::pipe().unwrap();
                 let mut buf = [0u8; 16];
 
-                // Drive the read RingFuture to Submitted state using a
-                // throwaway no-op waker so the Completion does NOT hold an
-                // Rc<Task>. This avoids the cycle that would otherwise leak
-                // the task across shutdown.
-                let mut read_fut = Box::pin(operations::read(&read_fd, &mut buf));
-                let noop = Waker::noop();
-                let mut cx = Context::from_waker(noop);
-                let _ = Pin::as_mut(&mut read_fut).poll(&mut cx);
-
                 ready.set();
-                // Suspend cooperatively using yield_io; its wake path is
-                // index-based and does not hold an Rc<Task>, so the task is
-                // free to be dropped cleanly during runtime shutdown.
-                loop {
-                    operations::yield_io().await;
-                }
+                operations::read(&read_fd, &mut buf).await.unwrap();
             })
         };
 
         // Wait for the spawned task to submit its read I/O.
         ready.wait().await.unwrap();
 
-        // Trigger runtime exit. The spawned task's pending RingFuture (with
-        // borrowed buffer) will be dropped after current_task has been
-        // cleared, exercising the Drop path that previously unwrapped.
         operations::shutdown_loop();
     }
 

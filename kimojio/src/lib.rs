@@ -5,7 +5,6 @@
 extern crate self as kimojio;
 
 use std::rc::Rc;
-use std::task::Waker;
 
 use futures::Future;
 pub use libc::{
@@ -112,7 +111,7 @@ enum CompletionState {
     },
     /// The I/O is submitted to the kernel
     Submitted {
-        waker: Waker,
+        waker: task_ref::Waiter,
         activity_id: Uuid,
         tag: u32,
         canceled: bool,

@@ -58,7 +58,6 @@ use crate::async_event::TaskSource;
 use crate::io_type::IOType;
 use crate::ring_future::{OwnedFdFuture, UnitFuture, UsizeFuture};
 use crate::task::{IoScopeCompletions, Task, TaskState};
-use crate::task_ref::wake_task;
 use crate::tracing::Events;
 use crate::{
     CanceledError, Completion, CompletionResources, CompletionState, Errno, Index, TaskHandleError,
@@ -1154,20 +1153,19 @@ impl Future for SetYieldCpuFuture {
         let current_task = task_state.get_current_task();
 
         match self.state {
-            YieldFutureState::CreatedIo => {
-                task_state.schedule_io(current_task);
+            YieldFutureState::CreatedIo | YieldFutureState::CreatedCpu => {
+                let native = cx.waker().will_wake(&current_task.waker);
+                if self.state == YieldFutureState::CreatedIo {
+                    task_state.schedule_io(current_task);
+                } else {
+                    task_state.schedule_cpu(current_task);
+                }
                 drop(task_state);
                 self.get_mut().state = YieldFutureState::Polled;
-                // Wake the context waker so that callers like FuturesUnordered
-                // know to re-poll this future when the task is next scheduled.
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            YieldFutureState::CreatedCpu => {
-                task_state.schedule_cpu(current_task);
-                drop(task_state);
-                self.get_mut().state = YieldFutureState::Polled;
-                cx.waker().wake_by_ref();
+                // Combinators such as FuturesUnordered also track ready children.
+                if !native {
+                    cx.waker().wake_by_ref();
+                }
                 Poll::Pending
             }
             YieldFutureState::Polled => {
@@ -1883,11 +1881,7 @@ impl IoScopeCompletionsGuard {
 
         for wait in gathered_completions.waits.drain(..) {
             wait.canceled.set(true);
-            wait.waker.use_mut(|waker| {
-                if let Some(waker) = waker {
-                    wake_task(&mut task_state, waker)
-                }
-            });
+            task_state = wait.wake(task_state);
         }
 
         // 3. wait for them to finish.

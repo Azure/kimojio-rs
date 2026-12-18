@@ -79,3 +79,7 @@ harness = false
 [[bench]]
 name = "io_scope"
 harness = false
+ 
+[[bench]]
+name = "remote_event"
+harness = false

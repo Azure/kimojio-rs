@@ -316,6 +316,10 @@ impl TraceBuffer {
 pub struct Ring(IoUring);
 
 impl Ring {
+    pub(crate) fn duplicate_fd(&self) -> Result<crate::OwnedFd, crate::Errno> {
+        rustix::io::fcntl_dupfd_cloexec(&self.0, 0)
+    }
+
     pub fn new(iopoll: bool) -> Self {
         let mut ring_builder = rustix_uring::IoUring::builder();
         if cfg!(feature = "setup_single_issuer") {

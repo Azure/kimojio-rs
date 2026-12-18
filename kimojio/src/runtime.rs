@@ -117,12 +117,12 @@ fn process_completions(
 
     let mut completions = 0;
     while let Some(cqe) = task_state.get_next_cqe(iopoll) {
-        completions += 1;
         if cqe.user_data().u64_() == crate::remote_event::WAKE_TOKEN {
-            cqe.result().expect("remote event poll failed");
-            task_state.remote_events.as_ref().unwrap().drain();
+            cqe.result().expect("remote event wake failed");
+            completions += u64::from(task_state.remote_events.as_ref().unwrap().complete_wake());
             continue;
         }
+        completions += 1;
         // SAFETY: there was one Rc::into_raw when the SQE was successfully
         // submitted and there will be one resulting CQE where we reconstitute
         // the Rc. When a timeout is used, there is a compensating

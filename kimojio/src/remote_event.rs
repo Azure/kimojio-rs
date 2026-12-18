@@ -45,9 +45,10 @@ use crate::{ChannelError, Errno, HandleTable, Index, OwnedFd, task::TaskState};
 /// ```
 pub fn remote_event() -> (RemoteEventSender, RemoteEventReceiver) {
     let mut state = TaskState::get();
+    let state = &mut *state;
     let events = state
         .remote_events
-        .get_or_insert_with(|| Rc::new(RemoteEvents::new()));
+        .get_or_insert_with(|| Rc::new(RemoteEvents::new(WakeTarget::new(&state.ring))));
     let mut registry = events.registry.borrow_mut();
     let index = registry.slots.insert_fn(|index| Registration {
         shared: Arc::new(SharedEvent {
@@ -254,30 +255,22 @@ impl Drop for RemoteEventReceiver {
 
 // A single atomic orders publication against the decision to block. Either
 // the runtime sees a ready bit before entering the kernel, or the first
-// sender sees SLEEPING alone and makes the descriptor readable.
+// sender sees SLEEPING alone and wakes the runtime.
 const LANES: usize = 63;
 const BUSY: u64 = 0;
 const SLEEPING: u64 = 1 << LANES;
 
 struct Wake {
     state: AtomicU64,
-    fd: Weak<OwnedFd>,
+    target: Weak<WakeTarget>,
 }
 
 impl Wake {
     fn signal(&self, lane: u8) {
         if self.state.fetch_or(1 << lane, AcqRel) == SLEEPING {
-            // Pin the descriptor only for a write. Surviving senders must
-            // neither keep a stopped runtime's fd open nor write to a reused fd.
-            let Some(fd) = self.fd.upgrade() else {
-                return;
-            };
-            loop {
-                match rustix::io::write(&fd, &1_u64.to_ne_bytes()) {
-                    Ok(_) | Err(Errno::AGAIN) => break,
-                    Err(Errno::INTR) => continue,
-                    Err(error) => panic!("remote event wake failed: {error}"),
-                }
+            // Pin the descriptor only while signaling, not for the sender's lifetime.
+            if let Some(target) = self.target.upgrade() {
+                target.signal();
             }
         }
     }
@@ -286,25 +279,85 @@ impl Wake {
 // Ordinary user_data is an aligned Completion pointer or zero for a timeout.
 pub(crate) const WAKE_TOKEN: u64 = 1;
 
+enum WakeTarget {
+    Ring(OwnedFd),
+    EventFd(OwnedFd),
+}
+
+impl WakeTarget {
+    fn new(ring: &crate::task::Ring) -> Self {
+        // The MSG_RING opcode probe doesn't tell us whether a sender without
+        // its own ring can post a CQE. Send one harmless wake to find out.
+        if let Ok(fd) = ring.duplicate_fd()
+            && send_msg_ring(&fd).is_ok()
+        {
+            return Self::Ring(fd);
+        }
+        Self::event_fd()
+    }
+
+    fn event_fd() -> Self {
+        Self::EventFd(
+            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+                .expect("cannot create remote event wakeup descriptor"),
+        )
+    }
+
+    fn signal(&self) {
+        loop {
+            let result = match self {
+                Self::Ring(fd) => send_msg_ring(fd),
+                Self::EventFd(fd) => rustix::io::write(fd, &1_u64.to_ne_bytes()).map(|_| ()),
+            };
+            match result {
+                Ok(()) => return,
+                // A full CQ or a saturated eventfd already wakes the runtime.
+                Err(Errno::OVERFLOW) if matches!(self, Self::Ring(_)) => return,
+                Err(Errno::AGAIN) if matches!(self, Self::EventFd(_)) => return,
+                Err(Errno::INTR) => continue,
+                Err(error) => panic!("remote event wake failed: {error}"),
+            }
+        }
+    }
+}
+
+fn send_msg_ring(fd: &OwnedFd) -> Result<(), Errno> {
+    let entry =
+        opcode::MsgRingData::new(types::Fd(fd.as_raw_fd()), 0, WAKE_TOKEN.into(), None).build();
+    // SAFETY: This register operation requires -1, not a valid BorrowedFd.
+    // The kernel copies one 64-byte SQE synchronously. It contains no pointers
+    // and the target descriptor stays open until the call returns.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_io_uring_register,
+            -1_i32,
+            rustix::io_uring::IoringRegisterOp::RegisterSendMsgRing as u32,
+            &entry,
+            1_u32,
+        )
+    };
+    if result < 0 {
+        return Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap());
+    }
+    Ok(())
+}
+
 pub(crate) struct RemoteEvents {
     wake: Arc<Wake>,
-    fd: Arc<OwnedFd>,
+    target: Arc<WakeTarget>,
     registry: RefCell<Registry>,
     armed: Cell<bool>,
 }
 
 impl RemoteEvents {
-    fn new() -> Self {
-        let fd = Arc::new(
-            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-                .expect("cannot create remote event wakeup descriptor"),
-        );
+    fn new(target: WakeTarget) -> Self {
+        let target = Arc::new(target);
         Self {
             wake: Arc::new(Wake {
                 state: AtomicU64::new(BUSY),
-                fd: Arc::downgrade(&fd),
+                target: Arc::downgrade(&target),
             }),
-            fd,
+            target,
             registry: RefCell::new(Registry {
                 active: Vec::with_capacity(1),
                 ready: Vec::with_capacity(4),
@@ -327,8 +380,10 @@ impl RemoteEvents {
         {
             return false;
         }
-        if !self.armed.replace(true) {
-            let entry = opcode::PollAdd::new(types::Fd(self.fd.as_raw_fd()), libc::POLLIN as u32)
+        if let WakeTarget::EventFd(fd) = &*self.target
+            && !self.armed.replace(true)
+        {
+            let entry = opcode::PollAdd::new(types::Fd(fd.as_raw_fd()), libc::POLLIN as u32)
                 .build()
                 .user_data(WAKE_TOKEN);
             #[allow(clippy::useless_conversion)]
@@ -338,11 +393,15 @@ impl RemoteEvents {
         true
     }
 
-    pub(crate) fn drain(&self) {
+    // Only an eventfd poll completes a locally submitted I/O operation.
+    pub(crate) fn complete_wake(&self) -> bool {
+        let WakeTarget::EventFd(fd) = &*self.target else {
+            return false;
+        };
         self.armed.set(false);
         loop {
-            match rustix::io::read(&self.fd, &mut [0; 8]) {
-                Ok(_) | Err(Errno::AGAIN) => break,
+            match rustix::io::read(fd, &mut [0; 8]) {
+                Ok(_) | Err(Errno::AGAIN) => return true,
                 Err(Errno::INTR) => continue,
                 Err(error) => panic!("remote event drain failed: {error}"),
             }
@@ -578,6 +637,16 @@ mod tests {
 
     #[crate::test]
     async fn repeated_sleep_transitions_do_not_lose_notifications() {
+        check_sleep_transitions().await;
+    }
+
+    #[crate::test]
+    async fn eventfd_fallback_rearms_after_each_wake() {
+        TaskState::get().remote_events = Some(Rc::new(RemoteEvents::new(WakeTarget::event_fd())));
+        check_sleep_transitions().await;
+    }
+
+    async fn check_sleep_transitions() {
         let (tx, mut rx) = remote_event();
         let (start, requests) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {

@@ -8,10 +8,8 @@
 //! the mutable borrow held by the main loop is suspended using into_inner
 //! any time that task code might need to mutably borrow task_state.
 //!
-//! TaskStateCell only enforces the invariant of a single borrow at a time in debug
-//! builds. It is therefore imperative that unit test coverage exists to catch
-//! any violations of this invariant. Turning on the enforcement in release
-//! builds causes a 7% regression in the 'parallel nop' bench.
+//! A remote sender can run during a destructor with TaskState already borrowed.
+//! Keep the borrow bit in release builds so it can fall back to eventfd.
 
 use std::ops::{Deref, DerefMut};
 
@@ -19,7 +17,6 @@ use crate::task::TaskState;
 
 pub struct TaskStateCell {
     cell: std::cell::UnsafeCell<TaskState>,
-    #[cfg(debug_assertions)]
     borrowed: std::cell::Cell<bool>,
 }
 
@@ -27,25 +24,27 @@ impl TaskStateCell {
     pub fn new(value: TaskState) -> Self {
         Self {
             cell: std::cell::UnsafeCell::new(value),
-            #[cfg(debug_assertions)]
             borrowed: std::cell::Cell::new(false),
         }
     }
 
+    #[inline(always)]
     pub fn borrow_mut(&self) -> TaskStateCellRef<'_> {
-        #[cfg(debug_assertions)]
-        {
-            if self.borrowed.get() {
-                panic!("TaskStateCell borrowed recursively");
-            }
-            self.borrowed.set(true);
-        }
+        self.try_borrow_mut()
+            .expect("TaskStateCell borrowed recursively")
+    }
 
+    #[inline(always)]
+    pub(crate) fn try_borrow_mut(&self) -> Option<TaskStateCellRef<'_>> {
+        if self.borrowed.replace(true) {
+            return None;
+        }
+        // SAFETY: Only the guard that acquired the borrow can clear it.
         let value_ref = unsafe { &mut *self.cell.get() };
-        TaskStateCellRef {
+        Some(TaskStateCellRef {
             value: self,
             value_ref,
-        }
+        })
     }
 }
 
@@ -81,8 +80,8 @@ impl DerefMut for TaskStateCellRef<'_> {
     }
 }
 
-#[cfg(debug_assertions)]
 impl Drop for TaskStateCellRef<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
         self.value.borrowed.set(false);
     }

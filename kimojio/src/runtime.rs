@@ -124,6 +124,9 @@ fn process_completions(
             _ => {}
         }
         completions += 1;
+        if task_state.complete_peer_send(cqe.user_data().u64_()) {
+            continue;
+        }
         // SAFETY: there was one Rc::into_raw when the SQE was successfully
         // submitted and there will be one resulting CQE where we reconstitute
         // the Rc. When a timeout is used, there is a compensating
@@ -258,6 +261,7 @@ pub(crate) fn submit_and_complete_io(
             // completions out of the kernel and then process the ready tasks along
             // with the new completions and tasks woken up by those completions
             let (want, enter_stats) = if busy_poll
+                || ring.has_saved_completion()
                 || iopoll
                 || any_ready
                 || in_flight_io_poll > 0
@@ -363,6 +367,7 @@ impl Runtime {
         Fut: Future + 'static,
     {
         let mut task_state = TaskState::get();
+        let wake_issuer = task_state.install_wake_issuer();
 
         // Set a new activity_id for each uringruntime thread
         let activity_id = uuid::Uuid::new_v4();
@@ -394,6 +399,7 @@ impl Runtime {
             self.run_loop(task_state, &task);
             task.lifecycle.result()
         }));
+        drop(wake_issuer);
         Self::shutdown();
         outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }

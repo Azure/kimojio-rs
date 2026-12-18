@@ -29,6 +29,10 @@ use crate::{ChannelError, Errno, HandleTable, Index, OwnedFd, task::TaskState};
 /// If you use the event with a queue, publish work before you notify and
 /// drain the queue after each successful wait.
 ///
+/// Sleeping receivers use ringless MSG_RING when available. On older kernels,
+/// a Kimojio sender can submit MSG_RING on its active ring; other senders use
+/// the receiver's shared eventfd without creating a runtime.
+///
 /// # Panics
 ///
 /// Panics if the runtime cannot create its shared wakeup descriptor.
@@ -281,8 +285,13 @@ pub(crate) const MSG_RING_TOKEN: u64 = 1;
 pub(crate) const EVENTFD_TOKEN: u64 = 3;
 
 struct WakeTarget {
-    ring: Option<OwnedFd>,
+    ring: Option<RingWake>,
     event_fd: OwnedFd,
+}
+
+enum RingWake {
+    Ringless(OwnedFd),
+    Peer(Arc<OwnedFd>),
 }
 
 impl WakeTarget {
@@ -290,10 +299,12 @@ impl WakeTarget {
         let mut target = Self::eventfd_only();
         // The MSG_RING opcode probe doesn't tell us whether a sender without
         // its own ring can post a CQE. Send one harmless wake to find out.
-        if let Ok(fd) = ring.duplicate_fd()
-            && send_msg_ring(&fd).is_ok()
-        {
-            target.ring = Some(fd);
+        if let Ok(fd) = ring.duplicate_fd() {
+            target.ring = Some(if send_msg_ring(&fd).is_ok() {
+                RingWake::Ringless(fd)
+            } else {
+                RingWake::Peer(Arc::new(fd))
+            });
         }
         target
     }
@@ -309,10 +320,18 @@ impl WakeTarget {
     fn signal(&self) {
         // The runtime's probe can succeed even if the sender cannot use
         // MSG_RING. This sender owns the wake; later notifications coalesce.
-        if let Some(fd) = &self.ring
-            && matches!(send_msg_ring(fd), Ok(()) | Err(Errno::OVERFLOW))
-        {
-            return;
+        match &self.ring {
+            Some(RingWake::Ringless(fd))
+                if matches!(send_msg_ring(fd), Ok(()) | Err(Errno::OVERFLOW)) =>
+            {
+                return;
+            }
+            Some(RingWake::Peer(fd)) if crate::task::Ring::try_wake_peer(fd) => {
+                #[cfg(test)]
+                tests::CONFIRMED_PEER_WAKE.set(true);
+                return;
+            }
+            _ => {}
         }
         eventfd_io(|| rustix::io::write(&self.event_fd, &1_u64.to_ne_bytes()))
             .expect("remote event wake failed");
@@ -466,6 +485,10 @@ mod tests {
     use super::*;
     use crate::{configuration::BusyPoll, operations};
     use std::time::{Duration, Instant};
+
+    thread_local! {
+        pub(super) static CONFIRMED_PEER_WAKE: Cell<bool> = const { Cell::new(false) };
+    }
 
     static_assertions::assert_impl_all!(RemoteEventSender: Send, Sync, Clone);
     static_assertions::assert_not_impl_any!(RemoteEventReceiver: Send, Sync);
@@ -715,7 +738,7 @@ mod tests {
         // A valid descriptor that is not a ring makes the sender's syscall fail.
         let not_a_ring = eventfd(0, EventfdFlags::CLOEXEC).unwrap();
         let target = WakeTarget {
-            ring: Some(not_a_ring),
+            ring: Some(RingWake::Ringless(not_a_ring)),
             ..WakeTarget::eventfd_only()
         };
         TaskState::get().remote_events = Some(Rc::new(RemoteEvents::new(target)));
@@ -727,6 +750,81 @@ mod tests {
         TaskState::get().remote_events =
             Some(Rc::new(RemoteEvents::new(WakeTarget::eventfd_only())));
         check_sleep_transitions().await;
+    }
+
+    #[crate::test]
+    async fn peer_opcode_and_external_eventfd_share_a_sleeping_receiver() {
+        // Force the Linux 6.6 backend even when ringless register is available.
+        if !TaskState::get()
+            .probe
+            .is_supported(opcode::MsgRingData::CODE)
+        {
+            return;
+        }
+        let destination = TaskState::get().ring.duplicate_fd().unwrap();
+        TaskState::get().remote_events = Some(Rc::new(RemoteEvents::new(WakeTarget {
+            ring: Some(RingWake::Peer(Arc::new(destination))),
+            ..WakeTarget::eventfd_only()
+        })));
+        let (peer, mut receiver) = remote_event();
+        let external = peer.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let producer = std::thread::spawn(move || {
+            crate::run(1, async move {
+                operations::nop().await.unwrap();
+                while peer.0.wake.state.load(Acquire) != SLEEPING {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                let before = TaskState::get().stats.in_flight_io.get();
+                peer.notify().unwrap();
+                assert!(
+                    CONFIRMED_PEER_WAKE.get(),
+                    "used fallback instead of MSG_RING"
+                );
+                assert_eq!(before, TaskState::get().stats.in_flight_io.get());
+            })
+            .unwrap()
+            .unwrap();
+        });
+        operations::timeout_at(deadline, receiver.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        producer.join().unwrap();
+        let producer = std::thread::spawn(move || {
+            while external.0.wake.state.load(Acquire) != SLEEPING {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            drop(external);
+        });
+        assert_eq!(
+            operations::timeout_at(deadline, receiver.wait()).await,
+            Ok(Err(ChannelError::Closed))
+        );
+        producer.join().unwrap();
+        assert!(Instant::now() < deadline);
+    }
+
+    #[crate::test]
+    async fn busy_issuer_and_failed_peer_send_both_signal_eventfd_immediately() {
+        operations::nop().await.unwrap();
+        let not_a_ring = eventfd(0, EventfdFlags::CLOEXEC).unwrap();
+        let target = WakeTarget {
+            ring: Some(RingWake::Peer(Arc::new(not_a_ring))),
+            ..WakeTarget::eventfd_only()
+        };
+        let before = TaskState::get().stats.in_flight_io.get();
+        {
+            let _borrow = TaskState::get();
+            target.signal();
+        }
+        target.signal();
+        assert_eq!(TaskState::get().stats.in_flight_io.get(), before);
+        let mut count = [0; 8];
+        rustix::io::read(&target.event_fd, &mut count).unwrap();
+        assert_eq!(u64::from_ne_bytes(count), 2);
     }
 
     async fn check_sleep_transitions() {

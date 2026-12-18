@@ -20,7 +20,10 @@ use std::{
 use rustix::event::{EventfdFlags, eventfd};
 use rustix_uring::{opcode, types};
 
-use crate::{ChannelError, Errno, HandleTable, Index, OwnedFd, task::TaskState};
+use crate::{
+    ChannelError, Errno, HandleTable, Index, OwnedFd,
+    task::{TaskReadyState, TaskState},
+};
 
 /// Creates a coalescing event on the current Kimojio runtime.
 ///
@@ -223,6 +226,13 @@ impl RemoteEventReceiver {
             }
         });
         poll_fn(|cx| {
+            if TaskState::get()
+                .current_task
+                .as_ref()
+                .is_some_and(|task| task.get_state() == TaskReadyState::Aborted)
+            {
+                panic!("Task aborted");
+            }
             if let Poll::Ready(result) = self.take_notification() {
                 return Poll::Ready(result);
             }
@@ -574,6 +584,39 @@ mod tests {
         );
         assert!(Instant::now() < deadline, "only the timeout woke the task");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn abort_completes_task_parked_on_remote_event() {
+        let configuration = crate::configuration::Configuration::new()
+            .set_exit_behavior(crate::configuration::ExitBehavior::WhenMainTaskCompletes);
+        let outcome = crate::run_with_configuration(
+            0,
+            async {
+                let (tx, mut rx) = remote_event();
+                let (started, ready) = futures::channel::oneshot::channel();
+                let task = operations::spawn_task(async move {
+                    started.send(()).unwrap();
+                    rx.wait().await
+                });
+                ready.await.unwrap();
+                task.abort();
+                let outcome =
+                    operations::timeout_at(Instant::now() + Duration::from_secs(1), task).await;
+                drop(tx);
+                outcome
+            },
+            configuration,
+        )
+        .unwrap()
+        .unwrap();
+
+        match outcome {
+            Ok(Err(crate::TaskHandleError::Panic(payload))) => {
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&"Task aborted"));
+            }
+            other => panic!("expected an aborted task to join, got {other:?}"),
+        }
     }
 
     #[test]

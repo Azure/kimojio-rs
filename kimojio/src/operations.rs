@@ -47,6 +47,7 @@ use libc::{AF_INET, AF_INET6, AF_UNIX, sa_family_t, sockaddr_in, sockaddr_in6, s
 use rustix::fs::AtFlags;
 use rustix::io_uring::{Mode, MsgHdr, SocketAddrOpaque, iovec};
 
+pub use crate::remote_event::{RemoteEventReceiver, RemoteEventSender, remote_event};
 pub use rustix::fd::OwnedFd;
 pub use rustix::io_uring::Advice;
 pub use rustix::net::{AddressFamily, Protocol, SocketType, ipproto};

@@ -507,6 +507,8 @@ pub struct TaskState {
     // A list of Ready tasks that would like to run with CPU priority
     pub ready_task_list_cpu: VecDeque<Rc<Task>>,
 
+    pub(crate) remote_events: Option<Rc<crate::remote_event::RemoteEvents>>,
+
     pub(crate) completion_pool: VecDeque<Rc<Completion>>,
 
     // All tasks
@@ -556,6 +558,7 @@ impl TaskState {
             fill_ready_task_list_io: VecDeque::new(),
             ready_task_list_io: VecDeque::new(),
             ready_task_list_cpu: VecDeque::new(),
+            remote_events: None,
             completion_pool: VecDeque::new(),
             tasks: HandleTable::new(),
             completed_tasks: VecDeque::new(),

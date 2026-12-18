@@ -5,10 +5,12 @@
 //! Use two separate cores, not siblings on one core.
 
 use std::{
+    future::poll_fn,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -48,6 +50,51 @@ fn measure_read() {
         "ready eventfd read: {:.1} ns",
         elapsed.saturating_sub(overhead).as_nanos() as f64 / 100_000.0
     );
+}
+
+// Post after polling the wait so the runtime must dispatch it. No other
+// thread or kernel wakeup contributes to the registration scaling measurement.
+async fn measure_dispatch() {
+    let (tx, mut rx) = operations::remote_event();
+    for count in [0, 3, 63, 4095, 0] {
+        let mut others: Vec<_> = (0..count).map(|_| operations::remote_event()).collect();
+        for active in [false, true] {
+            let mut parked = Vec::with_capacity(count);
+            if active {
+                for (_, receiver) in &mut others {
+                    let mut wait = Box::pin(receiver.wait());
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(wait.as_mut().poll(&mut cx).is_pending());
+                    parked.push(wait);
+                }
+            }
+            let start = Instant::now();
+            for _ in 0..5_000 {
+                let mut wait = std::pin::pin!(rx.wait());
+                let mut posted = false;
+                poll_fn(|cx| match wait.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        assert!(!posted);
+                        posted = true;
+                        tx.notify().unwrap();
+                        Poll::Pending
+                    }
+                    Poll::Ready(result) => {
+                        assert!(posted);
+                        result.unwrap();
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+            }
+            println!(
+                "registered={}, waiting={}, notify-to-resume={:.1} ns",
+                count + 1,
+                parked.len() + 1,
+                start.elapsed().as_nanos() as f64 / 5_000.0
+            );
+        }
+    }
 }
 
 async fn measure_wakes(producer_cpu: usize, count: usize, delay: Duration) {
@@ -105,12 +152,16 @@ fn main() {
         return;
     };
     pin(first);
-    if !std::env::args().any(|arg| arg == "--wakes-only") {
+    let wakes_only = std::env::args().any(|arg| arg == "--wakes-only");
+    if !wakes_only {
         measure_read();
     }
     kimojio::run(0, async move {
         measure_wakes(last, 20_000, Duration::from_micros(15)).await;
         measure_wakes(last, 50_000, Duration::ZERO).await;
+        if !wakes_only {
+            measure_dispatch().await;
+        }
     })
     .unwrap()
     .unwrap();

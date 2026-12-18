@@ -306,11 +306,11 @@ pub(crate) fn submit_and_complete_io(
 
     if !iopoll
         && let Some(events) = &task_state.remote_events
-        && events.finish_enter()
+        && let Some(dirty) = events.finish_enter()
     {
         let events = events.clone();
         let cell = task_state.into_inner();
-        events.dispatch();
+        events.dispatch(dirty);
         task_state = cell.borrow_mut();
     }
 

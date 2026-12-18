@@ -287,43 +287,46 @@ impl Wake {
 }
 
 // Ordinary user_data is an aligned Completion pointer or zero for a timeout.
-pub(crate) const WAKE_TOKEN: u64 = 1;
+pub(crate) const MSG_RING_TOKEN: u64 = 1;
+pub(crate) const EVENTFD_TOKEN: u64 = 3;
 
-enum WakeTarget {
-    Ring(OwnedFd),
-    EventFd(OwnedFd),
+struct WakeTarget {
+    ring: Option<OwnedFd>,
+    event_fd: OwnedFd,
 }
 
 impl WakeTarget {
     fn new(ring: &crate::task::Ring) -> Self {
+        let mut target = Self::eventfd_only();
         // The MSG_RING opcode probe doesn't tell us whether a sender without
         // its own ring can post a CQE. Send one harmless wake to find out.
         if let Ok(fd) = ring.duplicate_fd()
             && send_msg_ring(&fd).is_ok()
         {
-            return Self::Ring(fd);
+            target.ring = Some(fd);
         }
-        Self::event_fd()
+        target
     }
 
-    fn event_fd() -> Self {
-        Self::EventFd(
-            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+    fn eventfd_only() -> Self {
+        Self {
+            ring: None,
+            event_fd: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
                 .expect("cannot create remote event wakeup descriptor"),
-        )
+        }
     }
 
     fn signal(&self) {
+        // The runtime's probe can succeed even if the sender cannot use
+        // MSG_RING. This sender owns the wake; later notifications coalesce.
+        if let Some(fd) = &self.ring
+            && matches!(send_msg_ring(fd), Ok(()) | Err(Errno::OVERFLOW))
+        {
+            return;
+        }
         loop {
-            let result = match self {
-                Self::Ring(fd) => send_msg_ring(fd),
-                Self::EventFd(fd) => rustix::io::write(fd, &1_u64.to_ne_bytes()).map(|_| ()),
-            };
-            match result {
-                Ok(()) => return,
-                // A full CQ or a saturated eventfd already wakes the runtime.
-                Err(Errno::OVERFLOW) if matches!(self, Self::Ring(_)) => return,
-                Err(Errno::AGAIN) if matches!(self, Self::EventFd(_)) => return,
+            match rustix::io::write(&self.event_fd, &1_u64.to_ne_bytes()) {
+                Ok(_) | Err(Errno::AGAIN) => return,
                 Err(Errno::INTR) => continue,
                 Err(error) => panic!("remote event wake failed: {error}"),
             }
@@ -333,7 +336,7 @@ impl WakeTarget {
 
 fn send_msg_ring(fd: &OwnedFd) -> Result<(), Errno> {
     let entry =
-        opcode::MsgRingData::new(types::Fd(fd.as_raw_fd()), 0, WAKE_TOKEN.into(), None).build();
+        opcode::MsgRingData::new(types::Fd(fd.as_raw_fd()), 0, MSG_RING_TOKEN.into(), None).build();
     // SAFETY: This register operation requires -1, not a valid BorrowedFd.
     // The kernel copies one 64-byte SQE synchronously. It contains no pointers
     // and the target descriptor stays open until the call returns.
@@ -390,12 +393,14 @@ impl RemoteEvents {
         {
             return false;
         }
-        if let WakeTarget::EventFd(fd) = &*self.target
-            && !self.armed.replace(true)
-        {
-            let entry = opcode::PollAdd::new(types::Fd(fd.as_raw_fd()), libc::POLLIN as u32)
-                .build()
-                .user_data(WAKE_TOKEN);
+        // Keep the fallback armed across successful MSG_RING wakes.
+        if !self.armed.replace(true) {
+            let entry = opcode::PollAdd::new(
+                types::Fd(self.target.event_fd.as_raw_fd()),
+                libc::POLLIN as u32,
+            )
+            .build()
+            .user_data(EVENTFD_TOKEN);
             #[allow(clippy::useless_conversion)]
             ring.submit(&[entry.into()]);
             stats.increment_in_flight_io(1);
@@ -403,15 +408,11 @@ impl RemoteEvents {
         true
     }
 
-    // Only an eventfd poll completes a locally submitted I/O operation.
-    pub(crate) fn complete_wake(&self) -> bool {
-        let WakeTarget::EventFd(fd) = &*self.target else {
-            return false;
-        };
+    pub(crate) fn drain_eventfd(&self) {
         self.armed.set(false);
         loop {
-            match rustix::io::read(fd, &mut [0; 8]) {
-                Ok(_) | Err(Errno::AGAIN) => return true,
+            match rustix::io::read(&self.target.event_fd, &mut [0; 8]) {
+                Ok(_) | Err(Errno::AGAIN) => return,
                 Err(Errno::INTR) => continue,
                 Err(error) => panic!("remote event drain failed: {error}"),
             }
@@ -684,8 +685,21 @@ mod tests {
     }
 
     #[crate::test]
+    async fn failed_msg_ring_wakes_via_eventfd() {
+        // A valid descriptor that is not a ring makes the sender's syscall fail.
+        let not_a_ring = eventfd(0, EventfdFlags::CLOEXEC).unwrap();
+        let target = WakeTarget {
+            ring: Some(not_a_ring),
+            ..WakeTarget::eventfd_only()
+        };
+        TaskState::get().remote_events = Some(Rc::new(RemoteEvents::new(target)));
+        check_sleep_transitions().await;
+    }
+
+    #[crate::test]
     async fn eventfd_fallback_rearms_after_each_wake() {
-        TaskState::get().remote_events = Some(Rc::new(RemoteEvents::new(WakeTarget::event_fd())));
+        TaskState::get().remote_events =
+            Some(Rc::new(RemoteEvents::new(WakeTarget::eventfd_only())));
         check_sleep_transitions().await;
     }
 

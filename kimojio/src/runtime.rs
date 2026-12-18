@@ -117,10 +117,19 @@ fn process_completions(
 
     let mut completions = 0;
     while let Some(cqe) = task_state.get_next_cqe(iopoll) {
-        if cqe.user_data().u64_() == crate::remote_event::WAKE_TOKEN {
-            cqe.result().expect("remote event wake failed");
-            completions += u64::from(task_state.remote_events.as_ref().unwrap().complete_wake());
-            continue;
+        match cqe.user_data().u64_() {
+            crate::remote_event::MSG_RING_TOKEN => {
+                // A remote message does not retire a locally submitted SQE.
+                cqe.result().expect("remote event message failed");
+                continue;
+            }
+            crate::remote_event::EVENTFD_TOKEN => {
+                cqe.result().expect("remote event poll failed");
+                task_state.remote_events.as_ref().unwrap().drain_eventfd();
+                completions += 1;
+                continue;
+            }
+            _ => {}
         }
         completions += 1;
         // SAFETY: there was one Rc::into_raw when the SQE was successfully

@@ -1646,6 +1646,14 @@ pin_project_lite::pin_project! {
         wait: crate::async_event::WaitFuture<TaskSource>,
         _marker: PhantomData<T>,
     }
+
+    impl<T: 'static> PinnedDrop for TaskHandle<T> {
+        fn drop(this: Pin<&mut Self>) {
+            if let Some(source) = this.wait.source() {
+                source.task.detach();
+            }
+        }
+    }
 }
 
 impl<T: 'static> TaskHandle<T> {
@@ -2181,7 +2189,9 @@ pub fn virtual_clock_enable(enabled: bool) {
             ));
         }
     } else {
-        task_state.clock = None;
+        let clock = task_state.clock.take();
+        drop(task_state);
+        drop(clock);
     }
 }
 
@@ -2360,11 +2370,12 @@ pub fn virtual_clock_set_idle_advance(
     f: impl FnMut(std::time::Instant, Option<std::time::Instant>) -> Option<std::time::Duration>
     + 'static,
 ) {
-    TaskState::get()
+    let retired = TaskState::get()
         .clock
         .as_mut()
         .expect("virtual clock not enabled; call virtual_clock_enable(true) first")
         .set_idle_advance_fn(Some(Box::new(f)));
+    drop(retired);
 }
 
 /// Removes the idle advance callback, stopping automatic time advancement
@@ -2380,11 +2391,12 @@ pub fn virtual_clock_set_idle_advance(
 /// Panics if the virtual clock is not enabled.
 #[cfg(feature = "virtual-clock")]
 pub fn virtual_clock_clear_idle_advance() {
-    TaskState::get()
+    let retired = TaskState::get()
         .clock
         .as_mut()
         .expect("virtual clock not enabled; call virtual_clock_enable(true) first")
         .set_idle_advance_fn(None);
+    drop(retired);
 }
 
 /// Returns `true` if an idle advance callback is currently installed.

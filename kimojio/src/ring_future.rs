@@ -318,14 +318,14 @@ impl<'a, T: Unpin, C: MakeResult<T>> Drop for RingFuture<'a, T, C> {
                 &completion.state,
                 &completion.owned_resources,
             ) {
-                let current_task = task_state.current_task.as_ref().unwrap();
-                let task_id = current_task.task_index;
-                task_state.write_event(
-                    task_id,
-                    Events::FutureCanceled {
-                        activity_id: current_task.activity_id.get(),
-                    },
-                );
+                if let Some(current_task) = &task_state.current_task {
+                    task_state.write_event(
+                        current_task.task_index,
+                        Events::FutureCanceled {
+                            activity_id: current_task.activity_id.get(),
+                        },
+                    );
+                }
 
                 while pending_io_with_borrowed_resources::<T>(
                     &completion.state,
@@ -427,6 +427,32 @@ mod test {
             }
         }
         panic!("I/O did not complete");
+    }
+
+    #[crate::test]
+    async fn detached_pending_io_is_canceled() {
+        use crate::CompletionState;
+        use futures::future::{ready, select};
+
+        let (fd, _peer) = crate::pipe::bipipe();
+        let (started, setup) = futures::channel::oneshot::channel();
+        let read = async move {
+            let mut buf = [0; 1];
+            let mut io = operations::read(&fd, &mut buf);
+            let pending = futures::poll!(&mut io).is_pending();
+            let _ = started.send((pending, io.handle.clone()));
+            if pending {
+                io.await.unwrap();
+            }
+        };
+        // The ready branch wins and returns the pending read as part of the task result.
+        drop(operations::spawn_task(select(Box::pin(read), ready(()))));
+        let (pending, completion) = setup.await.unwrap();
+        assert!(pending);
+        let completion = completion.unwrap();
+        completion.state.use_mut(|state| {
+            assert!(matches!(state, CompletionState::Terminated));
+        });
     }
 
     #[crate::test]

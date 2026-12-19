@@ -21,6 +21,8 @@ fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateC
         // A running task could get "woken" while running, and then complete without
         // suspending.  In that case we should not repoll the task as it has nothing
         // to do.
+        // This stale queue entry may hold the last reference to the result.
+        task_state.completed_tasks.push_back(task);
         return task_state;
     }
 
@@ -213,24 +215,16 @@ pub(crate) fn submit_and_complete_io_all(
     busy_poll: bool,
 ) -> TaskStateCellRef<'_> {
     task_state = submit_and_complete_io(task_state, busy_poll, true);
-    task_state = submit_and_complete_io(task_state, busy_poll, false);
+    submit_and_complete_io(task_state, busy_poll, false)
+}
 
-    // If there are any completed tasks, we drop them with task_state_ref
-    // released in case their drop implementations try to call TaskState::get().
-    // At this point, no tasks are referenced from this call stack so any
-    // references to the task that remain would be from a TaskHandle if any,
-    // which can also safely be referenced since we do not use them except from
-    // user code which is polled outside the TaskState lock.
+fn drop_completed_tasks(mut task_state: TaskStateCellRef<'_>) -> TaskStateCellRef<'_> {
+    // Result destructors can borrow TaskState and make other tasks runnable.
     if !task_state.completed_tasks.is_empty() {
-        // temporarily replace completed_tasks with an empty vec
         let mut completed_tasks = std::mem::take(&mut task_state.completed_tasks);
-        // drop our reference to task_state
         let task_state_cell = task_state.into_inner();
-        // drop the tasks
         completed_tasks.clear();
-        // reborrow task state
         task_state = task_state_cell.borrow_mut();
-        // put back the (now empty) completed_tasks vec so we can re-use the allocated capacity
         task_state.completed_tasks = completed_tasks;
     }
 
@@ -480,6 +474,9 @@ impl Runtime {
                 }
             }
 
+            // Release detached results before advancing time or sleeping for I/O.
+            task_state = drop_completed_tasks(task_state);
+
             // If tasks were polled, they may have registered new timers —
             // the callback might have something to advance to now.
             #[cfg(feature = "virtual-clock")]
@@ -510,18 +507,18 @@ impl Runtime {
                 let advance_duration = cb(now, next_deadline);
                 task_state = cell.borrow_mut();
 
-                // Restore callback unless user code replaced/cleared it
-                // during invocation (dirty flag set by set_idle_advance_fn).
-                // If replaced, re-arm idle_advance_active so the new callback
-                // gets a chance to run on the next idle point.
-                // Guard: the callback may have called virtual_clock_enable(false),
-                // dropping the clock entirely. In that case, drop the old callback.
-                let was_replaced = if let Some(clock) = task_state.clock.as_mut() {
-                    clock.restore_idle_advance_fn(cb)
-                } else {
-                    drop(cb);
-                    false
+                // The callback may have replaced itself or disabled the clock.
+                // Its captures can re-enter the runtime when dropped.
+                let retired = match task_state.clock.as_mut() {
+                    Some(clock) => clock.restore_idle_advance_fn(cb),
+                    None => Some(cb),
                 };
+                let was_replaced = retired.is_some() && task_state.clock.is_some();
+                if let Some(retired) = retired {
+                    let cell = task_state.into_inner();
+                    drop(retired);
+                    task_state = cell.borrow_mut();
+                }
 
                 if let Some(dur) = advance_duration.filter(|d| !d.is_zero()) {
                     if let Some(clock) = task_state.clock.as_mut() {
@@ -593,6 +590,35 @@ mod test {
 
     use crate::{AsyncEvent, Errno, TaskHandleError, configuration::BusyPoll, operations};
 
+    #[crate::test]
+    async fn retained_waker_does_not_keep_detached_result_alive() {
+        use std::cell::Cell;
+
+        for detach_first in [true, false] {
+            let saved = Rc::new(Cell::new(None));
+            let slot = saved.clone();
+            let (tx, mut rx) = operations::remote_event();
+            let task = operations::spawn_task(async move {
+                std::future::poll_fn(|cx| {
+                    slot.set(Some(cx.waker().clone()));
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                tx
+            });
+            if !detach_first {
+                task.wait().await.unwrap();
+            }
+            drop(task);
+            operations::yield_io().await;
+            assert!(matches!(
+                futures::poll!(std::pin::pin!(rx.wait())),
+                std::task::Poll::Ready(Err(_))
+            ));
+            saved.take().unwrap().wake();
+        }
+    }
+
     #[test]
     fn abort_cleanup_panic_unwinds_the_runtime() {
         let panic = std::panic::catch_unwind(|| {
@@ -648,6 +674,62 @@ mod test {
                 panic!("self-abort must override the poll result");
             };
             assert_eq!(*payload.downcast::<&str>().unwrap(), "Task aborted");
+        }
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
+    async fn retired_idle_callbacks_can_reenter_the_runtime() {
+        use std::cell::Cell;
+
+        operations::virtual_clock_enable(true);
+        for retire in [
+            operations::virtual_clock_clear_idle_advance as fn(),
+            || operations::virtual_clock_set_idle_advance(|_, _| None),
+            || operations::virtual_clock_enable(false),
+        ] {
+            let dropped = Rc::new(Cell::new(false));
+            let flag = dropped.clone();
+            let task = operations::spawn_task(async move {
+                scopeguard::guard(flag, |flag| {
+                    drop(super::TaskState::get());
+                    flag.set(true);
+                })
+            });
+            task.wait().await.unwrap();
+            operations::virtual_clock_set_idle_advance(move |_, _| {
+                let _ = &task;
+                None
+            });
+            retire();
+            assert!(dropped.get());
+        }
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
+    async fn idle_callback_can_retire_itself() {
+        use std::cell::Cell;
+
+        for retire in [operations::virtual_clock_clear_idle_advance as fn(), || {
+            operations::virtual_clock_enable(false)
+        }] {
+            operations::virtual_clock_enable(true);
+            let dropped = Rc::new(Cell::new(false));
+            let guard = scopeguard::guard(dropped.clone(), |flag| {
+                drop(super::TaskState::get());
+                flag.set(true);
+            });
+            let ready = Rc::new(AsyncEvent::new());
+            let wake = ready.clone();
+            operations::virtual_clock_set_idle_advance(move |_, _| {
+                let _ = &guard;
+                retire();
+                wake.set();
+                None
+            });
+            ready.wait().await.unwrap();
+            assert!(dropped.get());
         }
     }
 

@@ -56,6 +56,14 @@ async fn main() -> Result<(), Errno> {
 
 Please see [CONTRIBUTING.md](CONTRIBUTING.md) for more information on how to contribute to this project.
 
+## Task lifetime
+
+Dropping a `TaskHandle` detaches the task. It does not cancel it. The runtime
+drops an unclaimed result as soon as the task has both finished and detached,
+in either order. A retained waker cannot keep the result alive. For example,
+if the result holds the last sender on a channel, the receiver can observe
+the channel closing before the runtime blocks for I/O.
+
 ## Virtual Clock for Testing
 
 Kimojio supports deterministic timing via a virtual clock, enabling tests

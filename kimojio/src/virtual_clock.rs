@@ -195,10 +195,13 @@ impl VirtualClockState {
     /// `Some(duration)`, virtual time advances by that amount. If `None`,
     /// the runtime blocks in io_uring normally.
     ///
-    /// Pass `None` to clear any installed callback.
-    pub(crate) fn set_idle_advance_fn(&mut self, f: Option<Box<IdleAdvanceFn>>) {
-        self.idle_advance_fn = f;
+    /// Pass `None` to clear the callback. Drop the old callback outside `TaskState`.
+    pub(crate) fn set_idle_advance_fn(
+        &mut self,
+        f: Option<Box<IdleAdvanceFn>>,
+    ) -> Option<Box<IdleAdvanceFn>> {
         self.idle_advance_dirty = true;
+        std::mem::replace(&mut self.idle_advance_fn, f)
     }
 
     /// Returns `true` if an idle advance callback is installed.
@@ -217,15 +220,15 @@ impl VirtualClockState {
 
     /// Restores the callback after invocation, unless user code touched
     /// the field during invocation (dirty flag set by `set_idle_advance_fn`).
-    /// Returns `true` if the callback was replaced or cleared during invocation
-    /// (dirty), so the caller can re-arm idle advancement for the new callback.
-    pub(crate) fn restore_idle_advance_fn(&mut self, f: Box<IdleAdvanceFn>) -> bool {
-        if !self.idle_advance_dirty {
-            self.idle_advance_fn = Some(f);
-            false
+    /// Returns the displaced callback for the caller to drop outside `TaskState`.
+    pub(crate) fn restore_idle_advance_fn(
+        &mut self,
+        f: Box<IdleAdvanceFn>,
+    ) -> Option<Box<IdleAdvanceFn>> {
+        if self.idle_advance_dirty {
+            Some(f)
         } else {
-            // User code called set/clear during invocation — drop the old callback.
-            true
+            self.idle_advance_fn.replace(f)
         }
     }
 }
@@ -629,21 +632,19 @@ mod tests {
         let cb = state.take_idle_advance_fn().unwrap();
         // dirty flag was reset by take
         assert!(!state.has_idle_advance_fn());
-        let was_replaced = state.restore_idle_advance_fn(cb);
-        assert!(!was_replaced);
+        assert!(state.restore_idle_advance_fn(cb).is_none());
         assert!(state.has_idle_advance_fn());
     }
 
     #[test]
-    fn restore_idle_advance_fn_drops_when_dirty() {
+    fn restore_idle_advance_fn_returns_callback_when_dirty() {
         let mut state = VirtualClockState::new(Instant::now());
         state.set_idle_advance_fn(Some(Box::new(|_, _| Some(Duration::from_secs(1)))));
         let cb = state.take_idle_advance_fn().unwrap();
         // Simulate user code calling set during invocation
         state.set_idle_advance_fn(None);
         // dirty flag is now set — restore should NOT put back the old callback
-        let was_replaced = state.restore_idle_advance_fn(cb);
-        assert!(was_replaced);
+        assert!(state.restore_idle_advance_fn(cb).is_some());
         assert!(!state.has_idle_advance_fn());
     }
 

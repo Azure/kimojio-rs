@@ -4,8 +4,8 @@
 //! suspend and be woken up by I/O. There can be many pending futures per task.
 //!
 use std::{
-    cell::Cell, collections::VecDeque, mem::swap, num::NonZeroUsize, panic::AssertUnwindSafe,
-    pin::Pin, rc::Rc, thread::ThreadId,
+    cell::Cell, collections::VecDeque, mem::swap, panic::AssertUnwindSafe, pin::Pin, rc::Rc,
+    thread::ThreadId,
 };
 
 #[cfg(feature = "io_uring_cmd")]
@@ -20,7 +20,7 @@ use lifecycle::TaskLifecycle;
 type IoUring = rustix_uring::IoUring<SQE, CQE>;
 
 use crate::{
-    Completion, EAGAIN, EBUSY, EINTR, HandleTable,
+    Completion, EAGAIN, EBUSY, EINTR, HandleTable, Index,
     async_event::{WaitData, WaitList},
     mut_in_place_cell::MutInPlaceCell,
     task_ref::wake_task,
@@ -155,7 +155,7 @@ pub struct Task {
     pub(crate) lifecycle: TaskLifecycle,
 
     // The identifier of this task.
-    pub task_index: u16,
+    pub task_index: Index,
 
     // If a task is high priority and wakes up another task, that task will
     // inherit the high priority and will be scheduled immediately, without
@@ -232,7 +232,7 @@ impl Task {
 
     fn new<F>(
         future: F,
-        task_index: u16,
+        task_index: Index,
         task_state: *const TaskState,
         activity_id: uuid::Uuid,
         tenant_id: uuid::Uuid,
@@ -265,7 +265,7 @@ pub(crate) struct TraceBuffer {
 
 impl TraceBuffer {
     #[inline(always)]
-    pub fn write_event(&self, task_index: u16, event: Events) {
+    pub fn write_event(&self, task_index: Option<Index>, event: Events) {
         if let Some(buffer) = &self.trace_configuration {
             buffer.trace(EventEnvelope {
                 thread_index: self.thread_idx,
@@ -648,13 +648,7 @@ impl TaskState {
     {
         let task_state_ptr = self as *const TaskState;
         let task_index = self.tasks.insert_fn(|task_index| {
-            Task::new(
-                future,
-                task_index.get() as u16,
-                task_state_ptr,
-                activity_id,
-                tenant_id,
-            )
+            Task::new(future, task_index, task_state_ptr, activity_id, tenant_id)
         });
         let task = self.tasks.get(task_index).unwrap().clone(); // just added
         self.task_count += 1;
@@ -723,8 +717,7 @@ impl TaskState {
         // borrow after updating task state and especially invoking wakers,
         // as this may recursively need to borrow TaskStateCellRef.
         let mut this = cell.borrow_mut();
-        let index = NonZeroUsize::new(task.task_index as usize).unwrap();
-        if let Some(task) = this.tasks.remove(index.into()) {
+        if let Some(task) = this.tasks.remove(task.task_index) {
             this.completed_tasks.push_back(task);
         }
         this.task_count -= 1;
@@ -768,8 +761,8 @@ impl TaskState {
     }
 
     #[inline(always)]
-    pub fn write_event(&self, task_index: u16, event: Events) {
-        self.trace_buffer.write_event(task_index, event)
+    pub fn write_event(&self, task_index: Index, event: Events) {
+        self.trace_buffer.write_event(Some(task_index), event)
     }
 
     pub fn abort_task(&mut self, task: Rc<Task>) {

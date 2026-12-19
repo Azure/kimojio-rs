@@ -132,7 +132,7 @@ pub(crate) struct Completion {
     // memory for timeouts
     timespec: rustix_uring::types::Timespec,
     tag: u32,
-    task_index: u16,
+    task_index: Index,
     iopoll: bool,
 }
 
@@ -315,6 +315,7 @@ impl TraceConfiguration for TestTraceConfiguration {
             task_index,
             event,
         } = event;
+        let task_index = task_index.map_or(0, |index| index.get());
         match event {
             tracing::Events::TaskScheduled {
                 activity_id,

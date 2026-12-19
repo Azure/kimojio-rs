@@ -69,6 +69,13 @@ and waits for completion before releasing borrowed buffers. The scope tracks
 its own operations, so cleanup also works when no task is running. For
 example, an idle callback can drop a task result that owns a pending scope.
 
+At shutdown, the runtime drops pending futures in batches while the I/O
+rings are still available. It preserves explicit aborts and records a shutdown
+error for other pending tasks. It marks each task complete and wakes its
+joiners. A surviving handle can retrieve the result once. If a destructor
+spawns more tasks, the runtime shuts them down in the next batch without
+polling them.
+
 ## Virtual Clock for Testing
 
 Kimojio supports deterministic timing via a virtual clock, enabling tests

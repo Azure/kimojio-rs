@@ -149,19 +149,34 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
     type Output = Result<T, Errno>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut task_state = TaskState::get();
-
         #[cfg(feature = "fault_injection")]
-        if let Some((count, fault)) = &mut task_state.fault {
-            if *count > 0 {
-                *count -= 1;
-            } else {
-                let fault = *fault;
-                task_state.fault = None;
-                return Poll::Ready(Err(fault));
+        {
+            let mut task_state = TaskState::get();
+            if let Some((count, fault)) = &mut task_state.fault {
+                if *count > 0 {
+                    *count -= 1;
+                } else {
+                    let fault = *fault;
+                    task_state.fault = None;
+                    return Poll::Ready(Err(fault));
+                }
             }
         }
 
+        let handle_ref = &mut self.get_mut().handle;
+        let completion = handle_ref
+            .as_ref()
+            .expect("It is illegal to poll a completed future");
+
+        // Cloning a custom waker can panic or drive completions. Do it before
+        // submission, outside both borrows, then inspect the state again.
+        let needs_waker = completion.state.use_mut(|state| match state {
+            CompletionState::Idle { .. } => true,
+            CompletionState::Submitted { waker, .. } => !waker.will_wake(cx.waker()),
+            _ => false,
+        });
+        let mut replacement = needs_waker.then(|| cx.waker().clone());
+        let mut task_state = TaskState::get();
         let task_state_ref = &mut *task_state;
         let task = &task_state_ref.current_task;
         let task = task.as_ref().unwrap();
@@ -169,15 +184,16 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
         let trace_buffer = &task_state_ref.trace_buffer;
         let ring = &mut task_state_ref.ring;
         let ring_poll = &mut task_state_ref.ring_poll;
-        let handle_ref = &mut self.get_mut().handle;
-        let completion = handle_ref
-            .as_ref()
-            .expect("It is illegal to poll a completed future");
-
         let tag = completion.tag;
         let result = completion.state.use_mut(|state| match state {
             CompletionState::Idle { entry, timespec } => {
                 let activity_id = task.activity_id.get();
+                // Check before submission, but leave ownership outside both
+                // borrows so a submission panic can safely drop the waker.
+                assert!(
+                    replacement.is_some(),
+                    "an idle completion requires a prepared waker"
+                );
                 let iopoll = completion.iopoll;
                 let (flags, entry_count) = if *timespec {
                     (Flags::IO_LINK, 2)
@@ -215,7 +231,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                 };
 
                 *state = CompletionState::Submitted {
-                    waker: cx.waker().clone(),
+                    waker: replacement.take().expect("checked before submission"),
                     activity_id,
                     tag,
                     canceled: false,
@@ -223,10 +239,9 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                 Poll::Pending
             }
             CompletionState::Submitted { waker, .. } => {
-                // Update the waker in case we were polled from a different task.
-                waker.clone_from(cx.waker());
-
-                // still waiting for a completion
+                if let Some(new) = &mut replacement {
+                    std::mem::swap(waker, new);
+                }
                 Poll::Pending
             }
             CompletionState::Completed {
@@ -266,7 +281,8 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
             let completion = handle_ref.take().unwrap();
             task_state.return_completion(completion);
         }
-
+        drop(task_state);
+        drop(replacement);
         result
     }
 }
@@ -410,6 +426,55 @@ impl MakeResult<[u64; 2]> for ResultToCqe {
 mod test {
     use crate::{AsyncEvent, Errno, OwnedFd, operations};
     use std::rc::Rc;
+    use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+
+    #[crate::test]
+    async fn waker_clone_panic_leaves_io_unsubmitted() {
+        use futures::FutureExt;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        static PANIC: RawWakerVTable =
+            RawWakerVTable::new(|_| panic!("clone failed"), |_| {}, |_| {}, |_| {});
+        // SAFETY: The callbacks ignore the data pointer and own no resources.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &PANIC)) };
+        let mut io = operations::nop();
+        let before = crate::task::TaskState::get().stats.in_flight_io.get();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            io.poll_unpin(&mut Context::from_waker(&waker))
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            crate::task::TaskState::get().stats.in_flight_io.get(),
+            before
+        );
+        io.await.unwrap();
+    }
+
+    #[crate::test]
+    async fn io_waker_callbacks_can_reenter_task_state() {
+        use futures::FutureExt;
+
+        fn reenter(_: *const ()) {
+            drop(crate::task::TaskState::get());
+        }
+        static REENTER: RawWakerVTable = RawWakerVTable::new(
+            |data| {
+                reenter(data);
+                RawWaker::new(data, &REENTER)
+            },
+            reenter,
+            reenter,
+            reenter,
+        );
+        // SAFETY: The callbacks use only thread-local state and ignore the pointer.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &REENTER)) };
+        let mut io = operations::nop();
+        for w in [&waker, Waker::noop(), &waker] {
+            assert!(io.poll_unpin(&mut Context::from_waker(w)).is_pending());
+        }
+        assert_eq!(completion_result(&io).await, Ok(0));
+        io.await.unwrap();
+    }
 
     async fn completion_result<T: Unpin, C: super::MakeResult<T>>(
         future: &super::RingFuture<'_, T, C>,

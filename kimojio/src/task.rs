@@ -262,12 +262,16 @@ impl Task {
     }
 
     pub(crate) fn poll(&self, cx: &mut std::task::Context) -> std::task::Poll<()> {
-        if self.get_state() == TaskReadyState::Aborted {
-            // A combinator need not poll any of its children when the task wakes.
-            self.abort_with("Task aborted");
-            return std::task::Poll::Ready(());
+        // A combinator need not poll any of its children when the task wakes.
+        if self.get_state() != TaskReadyState::Aborted {
+            let poll = self.active_state.use_mut(|state| state.as_mut().poll(cx));
+            // A task can abort itself, even after waking itself or producing a value.
+            if self.get_state() != TaskReadyState::Aborted {
+                return poll;
+            }
         }
-        self.active_state.use_mut(|state| state.as_mut().poll(cx))
+        self.abort_with("Task aborted");
+        std::task::Poll::Ready(())
     }
 
     pub(crate) fn abort_with(&self, message: &'static str) {
@@ -878,12 +882,9 @@ impl TaskState {
                 task.set_state(TaskReadyState::Aborted);
                 self.schedule_io_internal(task);
             }
-            TaskReadyState::Running => {
-                // if you abort yourself, then just panic
-                panic!("Task aborted");
-            }
-            // Ready tasks already have a queue entry.
-            TaskReadyState::Ready => {
+            // Running tasks finish cancellation on return from poll. Ready tasks
+            // either woke themselves during this poll or are already queued.
+            TaskReadyState::Running | TaskReadyState::Ready => {
                 task.set_state(TaskReadyState::Aborted);
             }
             // Already aborted tasks do not get re-aborted

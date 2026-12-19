@@ -1665,8 +1665,9 @@ impl<T: 'static> TaskHandle<T> {
         WaitFuture::new(self.wait.source().unwrap().task())
     }
 
-    /// Schedule the task for cancellation. The runtime drops its future instead
-    /// of polling it again. Joining the task returns [`TaskHandleError::Panic`]
+    /// Schedule the task for cancellation. The runtime never polls it again.
+    /// If the task aborts itself, its current poll continues, but the runtime
+    /// discards its result. Joining the task returns [`TaskHandleError::Panic`]
     /// with the message `"Task aborted"`. Completed tasks are unaffected.
     /// If a destructor panics during cancellation, the panic unwinds the runtime.
     pub fn abort(&self) {

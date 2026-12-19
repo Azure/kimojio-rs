@@ -402,6 +402,17 @@ impl Runtime {
             tenant_id,
         );
 
+        // A destructor can panic during cancellation. Release the loop's borrow
+        // and tear down pending I/O before propagating that panic to the caller.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_loop(task_state, &task);
+            task.result()
+        }));
+        Self::shutdown();
+        outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    fn run_loop(&self, mut task_state: TaskStateCellRef<'_>, task: &Task) {
         let (mut cool_down_time, poll_duration_ticks) = match self.busy_poll {
             BusyPoll::Never => (0, None),
             BusyPoll::Always => (0, None),
@@ -533,14 +544,12 @@ impl Runtime {
 
         task_state.enter_stats.report("enter_stats     ");
         task_state.enter_stats_wait.report("enter_stats_wait");
+    }
 
-        let result = task.result();
-
-        // Runtime shutdown teardown.
-        //
+    fn shutdown() {
         // Drop pending futures while the rings can still cancel and drain I/O.
         // Surviving handles retain a shutdown error instead of a live future.
-
+        let task_state = TaskState::get();
         let tasks_snapshot: Vec<Rc<Task>> =
             task_state.tasks.iter().map(|(_, t)| t.clone()).collect();
         drop(task_state);
@@ -575,8 +584,6 @@ impl Runtime {
         let old_state = std::mem::take(&mut *task_state);
         drop(task_state);
         drop(old_state);
-
-        result
     }
 }
 
@@ -587,20 +594,61 @@ mod test {
     use crate::{AsyncEvent, Errno, TaskHandleError, configuration::BusyPoll, operations};
 
     #[test]
-    #[should_panic(expected = "panic during abort cleanup")]
     fn abort_cleanup_panic_unwinds_the_runtime() {
-        let _ = crate::run(0, async {
-            let (started, ready) = futures::channel::oneshot::channel();
-            let child = operations::spawn_task(async move {
-                let _guard = scopeguard::guard((), |_| panic!("panic during abort cleanup"));
-                started.send(()).unwrap();
-                std::future::pending::<()>().await;
+        let panic = std::panic::catch_unwind(|| {
+            let _ = crate::run(0, async {
+                let (started, ready) = futures::channel::oneshot::channel();
+                let child = operations::spawn_task(async move {
+                    let _guard = scopeguard::guard((), |_| panic!("panic during abort cleanup"));
+                    started.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                });
+                ready.await.unwrap();
+                child.abort();
+                let _ = child.await;
             });
-            ready.await.unwrap();
-            child.abort();
-            // A panic returned as a join result must not satisfy should_panic.
-            let _ = child.await;
-        });
+        })
+        .unwrap_err();
+        assert_eq!(
+            *panic.downcast::<&str>().unwrap(),
+            "panic during abort cleanup"
+        );
+        assert_eq!(super::TaskState::get().get_task_count(), 0);
+        assert!(super::TaskState::get().current_task.is_none());
+        assert_eq!(crate::run(0, async { 42 }).unwrap().unwrap(), 42);
+    }
+
+    #[crate::test]
+    async fn self_abort_finishes_at_the_poll_boundary() {
+        for wake_first in [false, true] {
+            let handle = Rc::new(std::cell::OnceCell::<operations::TaskHandle<u32>>::new());
+            let own_handle = handle.clone();
+            let (returned, check_return) = futures::channel::oneshot::channel();
+            let child = operations::spawn_task(async move {
+                if wake_first {
+                    std::future::poll_fn(|cx| {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                }
+                own_handle.get().unwrap().abort();
+                returned.send(()).unwrap();
+                if !wake_first {
+                    std::future::pending::<()>().await;
+                }
+                42
+            });
+            assert!(handle.set(child).is_ok());
+            check_return
+                .await
+                .expect("abort must not unwind the running task");
+            let child = Rc::into_inner(handle).unwrap().into_inner().unwrap();
+            let Err(TaskHandleError::Panic(payload)) = child.await else {
+                panic!("self-abort must override the poll result");
+            };
+            assert_eq!(*payload.downcast::<&str>().unwrap(), "Task aborted");
+        }
     }
 
     #[crate::test]

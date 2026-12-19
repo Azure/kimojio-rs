@@ -324,12 +324,17 @@ impl WakeTarget {
         {
             return;
         }
-        loop {
-            match rustix::io::write(&self.event_fd, &1_u64.to_ne_bytes()) {
-                Ok(_) | Err(Errno::AGAIN) => return,
-                Err(Errno::INTR) => continue,
-                Err(error) => panic!("remote event wake failed: {error}"),
-            }
+        eventfd_io(|| rustix::io::write(&self.event_fd, &1_u64.to_ne_bytes()))
+            .expect("remote event wake failed");
+    }
+}
+
+fn eventfd_io(mut operation: impl FnMut() -> Result<usize, Errno>) -> Result<(), Errno> {
+    loop {
+        match operation() {
+            Ok(_) | Err(Errno::AGAIN) => return Ok(()),
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(error),
         }
     }
 }
@@ -410,13 +415,13 @@ impl RemoteEvents {
 
     pub(crate) fn drain_eventfd(&self) {
         self.armed.set(false);
-        loop {
-            match rustix::io::read(&self.target.event_fd, &mut [0; 8]) {
-                Ok(_) | Err(Errno::AGAIN) => return,
-                Err(Errno::INTR) => continue,
-                Err(error) => panic!("remote event drain failed: {error}"),
-            }
-        }
+        eventfd_io(|| rustix::io::read(&self.target.event_fd, &mut [0; 8]))
+            .expect("remote event drain failed");
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.wake.state.load(Acquire) & !SLEEPING != 0
     }
 
     // Withdraw sleep intent before running any wakers, including ordinary I/O.

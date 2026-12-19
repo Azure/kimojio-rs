@@ -416,29 +416,40 @@ async fn replace_callback_mid_test() {
     );
 }
 
+// A linked I/O timeout wakes the runtime without advancing virtual time.
+async fn wait_for_kernel_wake() {
+    let (reader, _writer) = kimojio::pipe::bipipe();
+    let result =
+        operations::read_with_timeout(&reader, &mut [0; 1], Some(Duration::from_millis(5))).await;
+    assert_eq!(result, Err(kimojio::Errno::TIME));
+}
+
 /// Callback returning None when no timers are pending blocks normally.
 #[kimojio::test]
 async fn callback_returns_none_when_no_timers() {
     operations::virtual_clock_enable(true);
-    let called = std::rc::Rc::new(std::cell::Cell::new(false));
-    let c = called.clone();
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = calls.clone();
 
-    operations::virtual_clock_set_idle_advance(move |_now, next| {
-        if next.is_none() {
-            c.set(true);
-            None
-        } else {
-            next.map(|d| d.saturating_duration_since(_now))
+    operations::virtual_clock_set_idle_advance(move |now, next| {
+        if count.get() == 0 {
+            assert!(next.is_none());
         }
+        count.set(count.get() + 1);
+        next.map(|deadline| deadline.saturating_duration_since(now))
     });
 
-    // No timers pending initially — callback should be called and return None
-    // But we need a task to actually run; sleep registers a timer so next won't be None.
-    // Instead, just verify has_idle_advance is true and the callback is installed.
-    assert!(operations::virtual_clock_has_idle_advance());
-
-    // Now use it with a real sleep to verify it works end-to-end
+    let start = operations::virtual_clock_now();
+    wait_for_kernel_wake().await;
+    assert_eq!(calls.get(), 1);
+    assert_eq!(operations::virtual_clock_now(), start);
     operations::sleep(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(calls.get(), 2);
+    assert_eq!(
+        operations::virtual_clock_now(),
+        start + Duration::from_secs(1)
+    );
+    operations::virtual_clock_clear_idle_advance();
 }
 
 /// Callback that always returns Duration::ZERO does not cause infinite loop.
@@ -446,16 +457,21 @@ async fn callback_returns_none_when_no_timers() {
 async fn zero_duration_return_does_not_loop() {
     operations::virtual_clock_enable(true);
 
-    // Install a callback that always returns ZERO — the runtime should not spin.
-    operations::virtual_clock_set_idle_advance(|_, _| Some(Duration::ZERO));
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = calls.clone();
+    operations::virtual_clock_set_idle_advance(move |_, next| {
+        assert!(next.is_none());
+        count.set(count.get() + 1);
+        Some(Duration::ZERO)
+    });
 
-    // Do a manual advance to verify the runtime isn't stuck
-    operations::virtual_clock_advance(Duration::from_secs(1));
-    let epoch = operations::virtual_clock_epoch();
-    assert_eq!(
-        operations::virtual_clock_now().duration_since(epoch),
-        Duration::from_secs(1)
-    );
+    let start = operations::virtual_clock_now();
+    for expected in 1..=2 {
+        wait_for_kernel_wake().await;
+        assert_eq!(calls.get(), expected);
+        assert_eq!(operations::virtual_clock_now(), start);
+    }
+    operations::virtual_clock_clear_idle_advance();
 }
 
 /// Callback calls virtual_clock_clear_idle_advance during invocation.
@@ -487,11 +503,14 @@ async fn conditional_callback_with_flag() {
     operations::virtual_clock_enable(true);
     let active = std::rc::Rc::new(std::cell::Cell::new(true));
     let a = active.clone();
+    let paused = std::rc::Rc::new(std::cell::Cell::new(None));
+    let observed = paused.clone();
 
     operations::virtual_clock_set_idle_advance(move |now, next| {
         if a.get() {
             next.map(|d| d.saturating_duration_since(now))
         } else {
+            assert!(observed.replace(next).is_none());
             None
         }
     });
@@ -499,14 +518,18 @@ async fn conditional_callback_with_flag() {
     // With flag=true, sleep completes
     operations::sleep(Duration::from_secs(10)).await.unwrap();
 
-    // Disable the flag — callback returns None, runtime should block.
-    // We can't test blocking directly, but we can verify the flag
-    // is respected by toggling it back and sleeping again.
     active.set(false);
+    let start = operations::virtual_clock_now();
+    let deadline = start + Duration::from_secs(10);
+    let mut sleep = pin!(operations::sleep_until(deadline));
+    assert!(operations::poll_once(sleep.as_mut()).await.is_none());
+    wait_for_kernel_wake().await;
+    assert_eq!(paused.get(), Some(deadline));
+    assert_eq!(operations::virtual_clock_now(), start);
 
-    // Re-enable so we don't hang, and verify it works again.
     active.set(true);
-    operations::sleep(Duration::from_secs(10)).await.unwrap();
+    sleep.await.unwrap();
+    assert_eq!(operations::virtual_clock_now(), deadline);
 }
 
 /// Callback A replaces itself with callback B and returns None.

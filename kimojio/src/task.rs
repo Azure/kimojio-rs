@@ -59,14 +59,14 @@ pub trait FutureOrResult {
     /// and the `result` call can be used to discover the result.
     fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context) -> std::task::Poll<()>;
 
-    /// Retrieve the result of the future. None is returned if the future has
-    /// not been polled to completion, or if the result has already been retrieved.
-    /// Some(()) indicates that the value has been written to the `value` pointer.
-    /// Some(Err(e)) indicates the future panicked, and e is the panic value.
+    /// Returns `None` if the task is still pending or the caller already took the result.
+    /// On success, writes the output to `value` and returns `Some(Ok(()))`.
+    /// On panic or abort, returns `Some(Err(payload))` without touching `value`.
     ///
-    ///  # Safety
+    /// # Safety
     ///
-    /// The caller must ensure that the pointer passed to out_value is of type T.
+    /// If the task can return `Ok`, `value` must point to writable, correctly
+    /// aligned storage for the task's output type.
     unsafe fn result(
         self: Pin<&mut Self>,
         value: *mut (),
@@ -262,16 +262,45 @@ impl Task {
     }
 
     pub(crate) fn poll(&self, cx: &mut std::task::Context) -> std::task::Poll<()> {
+        if self.get_state() == TaskReadyState::Aborted {
+            // A combinator need not poll any of its children when the task wakes.
+            self.abort_with("Task aborted");
+            return std::task::Poll::Ready(());
+        }
         self.active_state.use_mut(|state| state.as_mut().poll(cx))
+    }
+
+    pub(crate) fn abort_with(&self, message: &'static str) {
+        // Give the joiner the same result as a caught panic without panicking.
+        // The original output type is erased. We can use () here because this
+        // placeholder only returns the abort message as an error.
+        let failed = TaskFuture::<std::future::Pending<()>>::Result {
+            result: Some(Err(Box::new(message))),
+        };
+        let old = self
+            .active_state
+            .use_mut(|state| std::mem::replace(state, Box::pin(failed)));
+        // Release the cell before running user destructors and cancelling I/O.
+        drop(old);
+    }
+
+    fn start_running(&self) {
+        if !matches!(
+            self.get_state(),
+            TaskReadyState::Aborted | TaskReadyState::Complete
+        ) {
+            self.set_state(TaskReadyState::Running);
+        }
     }
 
     pub(crate) fn result<T>(&self) -> Option<Result<T, Box<dyn std::any::Any + Send + 'static>>> {
         self.active_state.use_mut(|state| {
             let mut result: MaybeUninit<T> = MaybeUninit::uninit();
-            // SAFETY: by construction, result is a pointer to T, and active_state is a TaskFuture<T>
+            // SAFETY: The original future produces T, and `result` provides storage
+            // for T. The placeholder from `abort_with` never writes to that storage.
             match unsafe { state.as_mut().result(result.as_mut_ptr() as *mut ()) } {
                 Some(Ok(())) => {
-                    // SAFETY: when Ok(()) is returned, result initializes value_out
+                    // SAFETY: `Some(Ok(()))` guarantees that `result` contains a T.
                     let result = unsafe { result.assume_init() };
                     Some(Ok(result))
                 }
@@ -816,10 +845,7 @@ impl TaskState {
     pub fn get_ready(&mut self) -> Option<Rc<Task>> {
         if let Some(task) = self.ready_task_list_io.pop_front() {
             self.stats.increment_tasks_polled_io();
-            let task_ready = task.get_state();
-            if task_ready != TaskReadyState::Aborted && task_ready != TaskReadyState::Complete {
-                task.set_state(TaskReadyState::Running);
-            }
+            task.start_running();
             self.last_ready_cpu = false;
             return Some(task);
         }
@@ -830,9 +856,7 @@ impl TaskState {
         }
 
         if let Some(task) = self.ready_task_list_cpu.pop_front() {
-            if task.get_state() != TaskReadyState::Aborted {
-                task.set_state(TaskReadyState::Running);
-            }
+            task.start_running();
             self.stats.increment_tasks_polled_cpu();
             self.last_ready_cpu = true;
             Some(task)
@@ -850,8 +874,7 @@ impl TaskState {
     pub fn abort_task(&mut self, task: Rc<Task>) {
         match task.get_state() {
             TaskReadyState::Suspend => {
-                // If tasks is suspended, mark it aborted and schedule it so the
-                // cancelation can be turned into a panic
+                // Run cancellation in the target task's context.
                 task.set_state(TaskReadyState::Aborted);
                 self.schedule_io_internal(task);
             }
@@ -859,7 +882,7 @@ impl TaskState {
                 // if you abort yourself, then just panic
                 panic!("Task aborted");
             }
-            // Ready tasks are scheduled to run, mark it panic but don't schedule
+            // Ready tasks already have a queue entry.
             TaskReadyState::Ready => {
                 task.set_state(TaskReadyState::Aborted);
             }

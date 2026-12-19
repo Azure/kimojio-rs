@@ -258,7 +258,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                     Ok(value) => Ok(C::make_success(value, big_cqe)),
                     Err(code) => {
                         trace_buffer.write_event(
-                            task.task_index,
+                            Some(task.task_index),
                             Events::IoError {
                                 tag,
                                 error: code.raw_os_error(),

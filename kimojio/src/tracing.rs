@@ -1,15 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::io_type::IOType;
+use crate::{Index, io_type::IOType};
 use uuid::Uuid;
 
 /// A wrapper containing a trace event with context information.
 pub struct EventEnvelope {
     /// The index of the thread that generated this event.
     pub thread_index: u8,
-    /// The index of the task that generated this event.
-    pub task_index: u16,
+    /// The full task slot, or `None` for a ring event without a task.
+    pub task_index: Option<Index>,
     /// The trace event.
     pub event: Events,
 }

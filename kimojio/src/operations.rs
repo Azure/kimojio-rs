@@ -1152,12 +1152,6 @@ impl Future for SetYieldCpuFuture {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut task_state = TaskState::get();
         let current_task = task_state.get_current_task();
-        let current_task_state = current_task.get_state();
-        if current_task_state == TaskReadyState::Aborted {
-            // If we were aborted between the time we yielded and now, then
-            // detect that and panic.
-            panic!("Task aborted");
-        }
 
         match self.state {
             YieldFutureState::CreatedIo => {
@@ -1671,9 +1665,11 @@ impl<T: 'static> TaskHandle<T> {
         WaitFuture::new(self.wait.source().unwrap().task())
     }
 
-    /// `abort` will schedule a task to run and then cause it to panic.  Panic
-    /// will occur when the task wakes up.  This will currently be detected in
-    /// the poll method of I/O, wait, and yield futures.
+    /// Schedule the task for cancellation. The runtime never polls it again.
+    /// If the task aborts itself, its current poll continues, but the runtime
+    /// discards its result. Joining the task returns [`TaskHandleError::Panic`]
+    /// with the message `"Task aborted"`. Completed tasks are unaffected.
+    /// If a destructor panics during cancellation, the panic unwinds the runtime.
     pub fn abort(&self) {
         let mut task_state = TaskState::get();
         task_state.abort_task(self.wait.source().unwrap().task())

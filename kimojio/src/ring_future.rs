@@ -27,7 +27,7 @@ use crate::{CompletionResources, CompletionState, Errno, MutInPlaceCell};
 pub use rustix::fd::OwnedFd;
 
 use crate::Completion;
-use crate::task::{TaskReadyState, TaskState};
+use crate::task::TaskState;
 
 #[cfg(feature = "io_uring_cmd")]
 use rustix_uring::squeue::Entry128 as SQE;
@@ -178,13 +178,6 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
         let result = completion.state.use_mut(|state| match state {
             CompletionState::Idle { entry, timespec } => {
                 let activity_id = task.activity_id.get();
-                let current_task_state = task.get_state();
-                if current_task_state == TaskReadyState::Aborted {
-                    // If we were aborted while suspended waiting for I/O, then
-                    // this is a good time to detect that and panic.
-                    panic!("Task aborted");
-                }
-
                 let iopoll = completion.iopoll;
                 let (flags, entry_count) = if *timespec {
                     (Flags::IO_LINK, 2)
@@ -230,13 +223,6 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                 Poll::Pending
             }
             CompletionState::Submitted { waker, .. } => {
-                let current_task_state = task.get_state();
-                if current_task_state == TaskReadyState::Aborted {
-                    // If we were aborted while suspended waiting for I/O, then
-                    // this is a good time to detect that and panic.
-                    panic!("Task aborted");
-                }
-
                 // Update the waker in case we were polled from a different task.
                 waker.clone_from(cx.waker());
 

@@ -156,12 +156,11 @@ fn process_completions(
                 panic!("You can't get a completion for an entry that is not submitted")
             }
             CompletionState::Submitted {
-                waker,
                 canceled,
                 activity_id,
                 tag,
+                ..
             } => {
-                let waker = waker.clone();
                 if result == Err(Errno::CANCELED) && !*canceled {
                     result = Err(Errno::TIME);
                 }
@@ -178,12 +177,16 @@ fn process_completions(
                     },
                 );
 
-                *state = CompletionState::Completed {
+                let completed = CompletionState::Completed {
                     result,
                     #[cfg(feature = "io_uring_cmd")]
                     big_cqe: *cqe.big_cqe(),
                 };
-
+                // Move the waker out without invoking its clone or drop callbacks.
+                let CompletionState::Submitted { waker, .. } = std::mem::replace(state, completed)
+                else {
+                    unreachable!()
+                };
                 waker
             }
             CompletionState::Terminated | CompletionState::Completed { .. } => {

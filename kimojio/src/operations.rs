@@ -61,7 +61,7 @@ use crate::task::{IoScopeCompletions, Task, TaskReadyState, TaskState};
 use crate::task_ref::wake_task;
 use crate::tracing::Events;
 use crate::{
-    CanceledError, Completion, CompletionResources, CompletionState, Errno, TaskHandleError,
+    CanceledError, Completion, CompletionResources, CompletionState, Errno, Index, TaskHandleError,
 };
 use rustix::fd::{AsFd, AsRawFd};
 use rustix_uring::{
@@ -1546,6 +1546,7 @@ pub fn log(args: std::fmt::Arguments<'_>) {
         task_index,
         ..
     } = task_identity();
+    let task_index = task_index.map_or(0, |index| index.get());
     print!("{:?}:{} {}", thread_id, task_index, std::fmt::format(args))
 }
 
@@ -1556,8 +1557,8 @@ pub struct TaskIdentity {
     pub thread_id: std::thread::ThreadId,
     /// The index of the thread within the runtime.
     pub thread_index: u8,
-    /// The index of the task within the runtime.
-    pub task_index: u16,
+    /// The full task slot, or `None` outside a task.
+    pub task_index: Option<Index>,
 }
 
 /// Returns the identity of the currently executing task.
@@ -1573,7 +1574,7 @@ pub fn task_identity() -> TaskIdentity {
         TaskIdentity {
             thread_id,
             thread_index,
-            task_index,
+            task_index: Some(task_index),
         }
     } else {
         // There is no task - could happen if task is dropped after loop exits
@@ -1581,7 +1582,7 @@ pub fn task_identity() -> TaskIdentity {
         TaskIdentity {
             thread_id,
             thread_index: 0,
-            task_index: 0,
+            task_index: None,
         }
     }
 }
@@ -2569,16 +2570,48 @@ mod test {
     }
 
     #[crate::test]
-    async fn spawn_60k_tasks() {
-        {
-            let mut tasks: Vec<_> = Vec::new();
-            for _ in 0..60000 {
-                tasks.push(operations::spawn_task(async {}))
-            }
+    async fn task_indices_cross_u16_boundary() {
+        use crate::task::TaskState;
 
-            operations::yield_io().await;
+        struct Scheduled(std::sync::mpsc::Sender<crate::Index>);
+        impl crate::TraceConfiguration for Scheduled {
+            fn trace(&self, event: crate::EventEnvelope) {
+                if matches!(event.event, crate::Events::TaskScheduled { .. }) {
+                    self.0.send(event.task_index.unwrap()).unwrap();
+                }
+            }
         }
 
+        let initial = TaskState::get().get_task_count();
+        let boundary = usize::from(u16::MAX);
+        let mut tasks = Vec::new();
+        for id in initial + 1..boundary {
+            tasks.push(operations::spawn_task(async move { id }));
+        }
+
+        // Run the boundary slots first, while the low slots are still occupied.
+        let (tx, rx) = std::sync::mpsc::channel();
+        TaskState::get().trace_buffer.trace_configuration = Some(Box::new(Scheduled(tx)));
+        operations::set_high_priority(true);
+        let high = std::array::from_fn::<_, 3, _>(|_| {
+            operations::spawn_task(async { operations::task_identity().task_index.unwrap() })
+        });
+        operations::set_high_priority(false);
+        TaskState::get().trace_buffer.trace_configuration = None;
+        for (id, task) in (boundary..).zip(high) {
+            let traced = rx.try_recv().unwrap();
+            assert_eq!(traced.get(), id);
+            assert_eq!(task.await.unwrap(), traced);
+        }
+        for (id, task) in (initial + 1..).zip(tasks) {
+            assert_eq!(task.await.unwrap(), id);
+        }
+        assert_eq!(TaskState::get().get_task_count(), initial);
+        assert_eq!(TaskState::get().tasks.len(), initial);
+    }
+
+    #[crate::test]
+    async fn spawn_60k_tasks() {
         for _ in 0..60000 {
             let handle = operations::spawn_task(async {});
             handle.await.unwrap();
@@ -3333,6 +3366,7 @@ mod test {
         impl crate::TraceConfiguration for Tracer {
             fn trace(&self, event: crate::EventEnvelope) {
                 match event.event {
+                    crate::Events::RingEnterEnd { .. } => assert!(event.task_index.is_none()),
                     crate::Events::IoStart {
                         activity_id, tag, ..
                     } => {

@@ -5,7 +5,7 @@ use std::{cell::Cell, collections::VecDeque, rc::Rc, time::Instant};
 use uuid::Uuid;
 
 use crate::{
-    AsyncEvent, ChannelError, MutInPlaceCell,
+    AsyncEvent, ChannelError, Index, MutInPlaceCell,
     async_event::{WaitData, WaitFuture, WaitList, WaitSource},
 };
 
@@ -339,7 +339,7 @@ impl<T> WaitSource for ChannelSendSource<'_, T> {
         self.channel.waiters.wake_all();
     }
 
-    fn register(&self, wait_data: &Rc<WaitData>, task_id: u16, activity_id: Uuid, tag: u32) {
+    fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32) {
         self.channel
             .waiters
             .register(wait_data, task_id, activity_id, tag);
@@ -365,7 +365,7 @@ impl<T> WaitSource for ChannelRecvSource<'_, T> {
         self.channel.waiters.wake_all();
     }
 
-    fn register(&self, wait_data: &Rc<WaitData>, task_id: u16, activity_id: Uuid, tag: u32) {
+    fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32) {
         self.channel
             .waiters
             .register(wait_data, task_id, activity_id, tag);

@@ -669,6 +669,34 @@ mod test {
 
     #[cfg(feature = "virtual-clock")]
     #[crate::test]
+    async fn retiring_idle_callback_drops_scoped_io_without_a_current_task() {
+        let (fd, _peer) = crate::pipe::bipipe();
+        let read = operations::io_scope(async move || {
+            let mut buf = [0; 1];
+            operations::read(&fd, &mut buf).await
+        });
+        // The ready branch leaves the pending scope in the task's result.
+        let task = operations::spawn_task(futures::future::select(
+            Box::pin(read),
+            std::future::ready(()),
+        ));
+        task.wait().await.unwrap();
+
+        let ready = Rc::new(AsyncEvent::new());
+        let wake = ready.clone();
+        operations::virtual_clock_enable(true);
+        operations::virtual_clock_set_idle_advance(move |_, _| {
+            let _ = &task;
+            operations::virtual_clock_clear_idle_advance();
+            wake.set();
+            None
+        });
+        ready.wait().await.unwrap();
+        operations::virtual_clock_enable(false);
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
     async fn retired_idle_callbacks_can_reenter_the_runtime() {
         use std::cell::Cell;
 

@@ -57,7 +57,7 @@ pub use rustix_uring::types::{OFlags, Statx};
 use crate::async_event::TaskSource;
 use crate::io_type::IOType;
 use crate::ring_future::{OwnedFdFuture, UnitFuture, UsizeFuture};
-use crate::task::{IoScopeCompletions, Task, TaskReadyState, TaskState};
+use crate::task::{IoScopeCompletions, Task, TaskState};
 use crate::task_ref::wake_task;
 use crate::tracing::Events;
 use crate::{
@@ -1650,7 +1650,7 @@ pin_project_lite::pin_project! {
     impl<T: 'static> PinnedDrop for TaskHandle<T> {
         fn drop(this: Pin<&mut Self>) {
             if let Some(source) = this.wait.source() {
-                source.task.detach();
+                source.task.lifecycle.detach();
             }
         }
     }
@@ -1663,7 +1663,7 @@ impl<T: 'static> TaskHandle<T> {
     /// the task result.
     pub fn is_complete(&self) -> bool {
         match self.wait.source() {
-            Some(source) => source.task.get_state() == TaskReadyState::Complete,
+            Some(source) => source.task.lifecycle.is_complete(),
             None => true,
         }
     }
@@ -1700,7 +1700,7 @@ impl<T> Future for TaskHandle<T> {
         match self.project().wait.poll(cx) {
             Poll::Ready(source) => match source {
                 Ok(source) => {
-                    let result = source.task.result::<T>().expect("Task result");
+                    let result = source.task.lifecycle.result::<T>().expect("Task result");
                     let result = result.map_err(TaskHandleError::Panic);
                     Poll::Ready(result)
                 }

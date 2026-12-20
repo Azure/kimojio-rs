@@ -9,7 +9,7 @@ use rustix_uring::Errno;
 use crate::{
     Completion, CompletionState, OwnedFd, RuntimeHandle,
     configuration::{BusyPoll, Configuration, ExitBehavior},
-    task::{Task, TaskReadyState, TaskState},
+    task::{Task, TaskState},
     task_ref::create_waker,
     task_state_cell::TaskStateCellRef,
     timer::Timer,
@@ -17,7 +17,7 @@ use crate::{
 };
 
 fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateCellRef<'_> {
-    if task.get_state() == TaskReadyState::Complete {
+    if task.lifecycle.is_complete() {
         // A running task could get "woken" while running, and then complete without
         // suspending.  In that case we should not repoll the task as it has nothing
         // to do.
@@ -40,23 +40,12 @@ fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateC
 
     let waker = create_waker(task.clone());
     let mut context = std::task::Context::from_waker(&waker);
-    let complete = match task.poll(&mut context) {
-        std::task::Poll::Pending => {
-            // tasks that return Pending lose their high_priority bit
-            task.high_priority.set(false);
-
-            if task.get_state() == TaskReadyState::Running {
-                task.set_state(TaskReadyState::Suspend);
-            }
-
-            false
-        }
-        std::task::Poll::Ready(()) => true,
-    };
+    let complete = task.lifecycle.poll(&mut context).is_ready();
 
     let mut task_state = if complete {
         TaskState::complete_task(task_state_ref, &task)
     } else {
+        task.high_priority.set(false);
         task_state_ref.borrow_mut()
     };
 
@@ -65,7 +54,7 @@ fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateC
     task_state.write_event(
         task.task_index,
         Events::TaskRunEnd {
-            action: task.get_state() as u8,
+            action: task.lifecycle.state() as u8,
             complete,
             tag,
             start_time,
@@ -400,7 +389,7 @@ impl Runtime {
         // and tear down pending I/O before propagating that panic to the caller.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.run_loop(task_state, &task);
-            task.result()
+            task.lifecycle.result()
         }));
         Self::shutdown();
         outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -425,7 +414,7 @@ impl Runtime {
         while task_state.keep_running {
             let should_exit = match self.exit_behavior {
                 ExitBehavior::WhenEmpty => task_state.get_task_count() == 0,
-                ExitBehavior::WhenMainTaskCompletes => task.get_state() == TaskReadyState::Complete,
+                ExitBehavior::WhenMainTaskCompletes => task.lifecycle.is_complete(),
             };
             if should_exit {
                 break;
@@ -567,7 +556,7 @@ impl Runtime {
                 TaskState::get().current_task = None;
             });
 
-            other_task.abort_with("task aborted: runtime shutdown while I/O or wait was pending");
+            other_task.lifecycle.shutdown();
         }
         drop(tasks_snapshot);
 

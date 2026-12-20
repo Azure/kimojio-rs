@@ -4,14 +4,8 @@
 //! suspend and be woken up by I/O. There can be many pending futures per task.
 //!
 use std::{
-    cell::Cell,
-    collections::VecDeque,
-    mem::{MaybeUninit, swap},
-    num::NonZeroUsize,
-    panic::AssertUnwindSafe,
-    pin::Pin,
-    rc::Rc,
-    thread::ThreadId,
+    cell::Cell, collections::VecDeque, mem::swap, num::NonZeroUsize, panic::AssertUnwindSafe,
+    pin::Pin, rc::Rc, thread::ThreadId,
 };
 
 #[cfg(feature = "io_uring_cmd")]
@@ -19,6 +13,9 @@ use rustix_uring::{cqueue::Entry32 as CQE, squeue::Entry128 as SQE};
 
 #[cfg(not(feature = "io_uring_cmd"))]
 use rustix_uring::{cqueue::Entry as CQE, squeue::Entry as SQE};
+
+mod lifecycle;
+use lifecycle::TaskLifecycle;
 
 type IoUring = rustix_uring::IoUring<SQE, CQE>;
 
@@ -150,8 +147,7 @@ pub struct Task {
     // The tenant_id associated with this task, for tracing.
     pub tenant_id: Cell<uuid::Uuid>,
 
-    active_state: MutInPlaceCell<Option<Pin<Box<dyn FutureOrResult>>>>,
-    detached: Cell<bool>,
+    pub(crate) lifecycle: TaskLifecycle,
 
     // The identifier of this task.
     pub task_index: u16,
@@ -160,13 +156,6 @@ pub struct Task {
     // inherit the high priority and will be scheduled immediately, without
     // necessarily wait for I/O to be submitted.
     pub high_priority: Cell<bool>,
-
-    // The current state of this task..
-    // Ready    => in a ready list (needs to be polled)
-    // Running  => poll method is currently executing
-    // Suspend  => not in a ready list and not running (e.g. waiting for I/O)
-    // Complete => poll method returned completion, should no longer be polled
-    ready: Cell<TaskReadyState>,
 
     pub tag: Cell<u32>,
 
@@ -246,13 +235,10 @@ impl Task {
     where
         F: Future + 'static,
     {
-        let future = Box::pin(TaskFuture::Future { future });
         Rc::new(Task {
             activity_id: Cell::new(activity_id),
             tenant_id: Cell::new(tenant_id),
-            active_state: MutInPlaceCell::new(Some(future)),
-            detached: Cell::new(false),
-            ready: Cell::new(TaskReadyState::Ready),
+            lifecycle: TaskLifecycle::new(future),
             joining_tasks: WaitList::new(),
             task_index,
             high_priority: Cell::new(false),
@@ -261,94 +247,6 @@ impl Task {
             io_scope_completions: MutInPlaceCell::new(None),
             task_state,
         })
-    }
-
-    pub(crate) fn poll(&self, cx: &mut std::task::Context) -> std::task::Poll<()> {
-        // A combinator need not poll any of its children when the task wakes.
-        if self.get_state() != TaskReadyState::Aborted {
-            let poll = self
-                .active_state
-                .use_mut(|state| state.as_mut().unwrap().as_mut().poll(cx));
-            // A task can abort itself, even after waking itself or producing a value.
-            if self.get_state() != TaskReadyState::Aborted {
-                return poll;
-            }
-        }
-        self.abort_with("Task aborted");
-        std::task::Poll::Ready(())
-    }
-
-    pub(crate) fn abort_with(&self, message: &'static str) {
-        // Give the joiner the same result as a caught panic without panicking.
-        // The original output type is erased. We can use () here because this
-        // placeholder only returns the abort message as an error.
-        let failed = TaskFuture::<std::future::Pending<()>>::Result {
-            result: Some(Err(Box::new(message))),
-        };
-        let old = self
-            .active_state
-            .use_mut(|state| state.replace(Box::pin(failed)));
-        // Release the cell before running user destructors and cancelling I/O.
-        drop(old);
-    }
-
-    pub(crate) fn detach(&self) {
-        self.detached.set(true);
-        if self.get_state() == TaskReadyState::Complete {
-            self.discard_result();
-        }
-    }
-
-    fn discard_result(&self) {
-        // Wakers can outlive the only handle entitled to take the result.
-        let result = self.active_state.use_mut(Option::take);
-        drop(result);
-    }
-
-    pub(crate) fn finish(&self) {
-        debug_assert_ne!(self.get_state(), TaskReadyState::Complete);
-        self.set_state(TaskReadyState::Complete);
-        if self.detached.get() {
-            self.discard_result();
-        }
-        self.joining_tasks.wake_all();
-    }
-
-    fn start_running(&self) {
-        if !matches!(
-            self.get_state(),
-            TaskReadyState::Aborted | TaskReadyState::Complete
-        ) {
-            self.set_state(TaskReadyState::Running);
-        }
-    }
-
-    pub(crate) fn result<T>(&self) -> Option<Result<T, Box<dyn std::any::Any + Send + 'static>>> {
-        self.active_state.use_mut(|state| {
-            let state = state.as_mut()?;
-            let mut result: MaybeUninit<T> = MaybeUninit::uninit();
-            // SAFETY: The original future produces T, and `result` provides storage
-            // for T. The placeholder from `abort_with` never writes to that storage.
-            match unsafe { state.as_mut().result(result.as_mut_ptr() as *mut ()) } {
-                Some(Ok(())) => {
-                    // SAFETY: `Some(Ok(()))` guarantees that `result` contains a T.
-                    let result = unsafe { result.assume_init() };
-                    Some(Ok(result))
-                }
-                Some(Err(e)) => Some(Err(e)),
-                None => None,
-            }
-        })
-    }
-
-    #[inline(always)]
-    pub(crate) fn get_state(&self) -> TaskReadyState {
-        self.ready.get()
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_state(&self, state: TaskReadyState) {
-        self.ready.set(state);
     }
 }
 
@@ -792,46 +690,14 @@ impl TaskState {
     }
 
     pub fn schedule_io(&mut self, task: Rc<Task>) {
-        match task.get_state() {
-            TaskReadyState::Complete => {
-                // ignore I/O completions trying to schedule a completed task. This happens
-                // if a task is completed with pending I/O outstanding
-            }
-            TaskReadyState::Running | TaskReadyState::Suspend => {
-                // yield_io and yield_cpu call schedule_io on themselves when they are in
-                // running state.  We allow this but it is important that they immediately
-                // return Pending so that we don't have a running task in Ready state.
-                task.ready.set(TaskReadyState::Ready);
-                self.schedule_io_internal(task);
-            }
-            TaskReadyState::Ready | TaskReadyState::Aborted => {
-                // Ignore scheduling a task that is already ready or canceled
-            }
-            TaskReadyState::Unknown => {
-                panic!("Invalid task state");
-            }
+        if task.lifecycle.schedule() {
+            self.schedule_io_internal(task);
         }
     }
 
     pub fn schedule_cpu(&mut self, task: Rc<Task>) {
-        match task.get_state() {
-            TaskReadyState::Complete => {
-                // ignore I/O completions trying to schedule a completed task. This happens
-                // if a task is completed with pending I/O outstanding
-            }
-            TaskReadyState::Running | TaskReadyState::Suspend => {
-                // yield_io and yield_cpu call schedule_io on themselves when they are in
-                // running state.  We allow this but it is important that they immediately
-                // return Pending so that we don't have a running task in Ready state.
-                task.set_state(TaskReadyState::Ready);
-                self.ready_task_list_cpu.push_back(task);
-            }
-            TaskReadyState::Ready | TaskReadyState::Aborted => {
-                // Ignore scheduling a task that is already ready or canceled
-            }
-            TaskReadyState::Unknown => {
-                panic!("Invalid task state");
-            }
+        if task.lifecycle.schedule() {
+            self.ready_task_list_cpu.push_back(task);
         }
     }
 
@@ -846,7 +712,8 @@ impl TaskState {
     }
 
     pub fn complete_task<'a>(cell: &'a TaskStateCell, task: &Task) -> TaskStateCellRef<'a> {
-        task.finish();
+        task.lifecycle.finish();
+        task.joining_tasks.wake_all();
 
         // borrow after updating task state and especially invoking wakers,
         // as this may recursively need to borrow TaskStateCellRef.
@@ -874,7 +741,7 @@ impl TaskState {
     pub fn get_ready(&mut self) -> Option<Rc<Task>> {
         if let Some(task) = self.ready_task_list_io.pop_front() {
             self.stats.increment_tasks_polled_io();
-            task.start_running();
+            task.lifecycle.start_running();
             self.last_ready_cpu = false;
             return Some(task);
         }
@@ -885,7 +752,7 @@ impl TaskState {
         }
 
         if let Some(task) = self.ready_task_list_cpu.pop_front() {
-            task.start_running();
+            task.lifecycle.start_running();
             self.stats.increment_tasks_polled_cpu();
             self.last_ready_cpu = true;
             Some(task)
@@ -901,23 +768,8 @@ impl TaskState {
     }
 
     pub fn abort_task(&mut self, task: Rc<Task>) {
-        match task.get_state() {
-            TaskReadyState::Suspend => {
-                // Run cancellation in the target task's context.
-                task.set_state(TaskReadyState::Aborted);
-                self.schedule_io_internal(task);
-            }
-            // Running tasks finish cancellation on return from poll. Ready tasks
-            // either woke themselves during this poll or are already queued.
-            TaskReadyState::Running | TaskReadyState::Ready => {
-                task.set_state(TaskReadyState::Aborted);
-            }
-            // Already aborted tasks do not get re-aborted
-            TaskReadyState::Aborted => (),
-            // Complete tasks can not be aborted, ignore
-            TaskReadyState::Complete => (),
-            // Tasks should never be in Unknown state
-            TaskReadyState::Unknown => unreachable!(),
+        if task.lifecycle.abort() {
+            self.schedule_io_internal(task);
         }
     }
 

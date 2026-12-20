@@ -57,7 +57,7 @@ pub use rustix_uring::types::{OFlags, Statx};
 use crate::async_event::TaskSource;
 use crate::io_type::IOType;
 use crate::ring_future::{OwnedFdFuture, UnitFuture, UsizeFuture};
-use crate::task::{IoScopeCompletions, Task, TaskReadyState, TaskState};
+use crate::task::{IoScopeCompletions, Task, TaskState};
 use crate::task_ref::wake_task;
 use crate::tracing::Events;
 use crate::{
@@ -1646,6 +1646,14 @@ pin_project_lite::pin_project! {
         wait: crate::async_event::WaitFuture<TaskSource>,
         _marker: PhantomData<T>,
     }
+
+    impl<T: 'static> PinnedDrop for TaskHandle<T> {
+        fn drop(this: Pin<&mut Self>) {
+            if let Some(source) = this.wait.source() {
+                source.task.lifecycle.detach();
+            }
+        }
+    }
 }
 
 impl<T: 'static> TaskHandle<T> {
@@ -1655,7 +1663,7 @@ impl<T: 'static> TaskHandle<T> {
     /// the task result.
     pub fn is_complete(&self) -> bool {
         match self.wait.source() {
-            Some(source) => source.task.get_state() == TaskReadyState::Complete,
+            Some(source) => source.task.lifecycle.is_complete(),
             None => true,
         }
     }
@@ -1692,7 +1700,7 @@ impl<T> Future for TaskHandle<T> {
         match self.project().wait.poll(cx) {
             Poll::Ready(source) => match source {
                 Ok(source) => {
-                    let result = source.task.result::<T>().expect("Task result");
+                    let result = source.task.lifecycle.result::<T>().expect("Task result");
                     let result = result.map_err(TaskHandleError::Panic);
                     Poll::Ready(result)
                 }
@@ -1843,28 +1851,20 @@ pub fn io_scope_cancel() {
     task.cancel_io_scope_completions(task_state);
 }
 
-/// If called with an io_scope callback, will cancel all the pending
-/// I/O accumulated since the start of the scope. The scope remains
-/// open and will continue gathering I/O until it exits.
-///
-/// Calling io_scope_cancel before returning from an io_scope is a
-/// way to ensure that futures in the scope have completed before
-/// they drop.
-///
-/// Note that this is a blocking call. Other tasks in this uringruntime
-/// thread will not make progress until this call returns. It should
-/// most likely be the last call in the io_scope callback. If there are
-/// I/O that do not respond quickly to cancellation then that could cause
-/// stalls.
-fn io_scope_cancel_and_wait_internal(new_io_scope_completions: Option<IoScopeCompletions>) {
-    let mut task_state = TaskState::get();
-    let task = task_state.get_current_task();
+/// Owns the scope's I/O between polls. A pending scope can be dropped outside
+/// a task, so cancellation must not depend on the current task's scope.
+struct IoScopeCompletionsGuard(Option<IoScopeCompletions>);
 
-    // restore remembered completions and get the I/O gathered for this task while f was running
-    let gathered_completions = task.replace_io_scope_completions(new_io_scope_completions);
-
-    // now we have to wait until all gathered completions are done.
-    if let Some(mut gathered_completions) = gathered_completions {
+impl IoScopeCompletionsGuard {
+    /// Blocks this runtime thread until the scope's pending I/O has drained.
+    fn cancel_and_wait(&mut self) {
+        let Some(mut gathered_completions) = self.0.take() else {
+            return;
+        };
+        if gathered_completions.completions.is_empty() && gathered_completions.waits.is_empty() {
+            return;
+        }
+        let mut task_state = TaskState::get();
         // Fast path: everything the scope started already completed, so skip the ring enter.
         retain_incomplete(&mut gathered_completions.completions, &mut task_state);
         if gathered_completions.completions.is_empty() && gathered_completions.waits.is_empty() {
@@ -1896,6 +1896,12 @@ fn io_scope_cancel_and_wait_internal(new_io_scope_completions: Option<IoScopeCom
 
             retain_incomplete(&mut gathered_completions.completions, &mut task_state);
         }
+    }
+}
+
+impl Drop for IoScopeCompletionsGuard {
+    fn drop(&mut self) {
+        self.cancel_and_wait();
     }
 }
 
@@ -1931,28 +1937,6 @@ impl<F: Future> Future for CatchUnwindFuture<F> {
     }
 }
 
-/// Guard that cancels any remaining I/O completions on drop.
-/// This ensures that if an `IoScopeFuture` is dropped while pending
-/// (e.g., a `select!` branch loses), captured I/O is properly cancelled.
-struct IoScopeCompletionsGuard(Option<IoScopeCompletions>);
-
-impl Drop for IoScopeCompletionsGuard {
-    fn drop(&mut self) {
-        if let Some(completions) = self.0.take() {
-            if completions.completions.is_empty() && completions.waits.is_empty() {
-                return;
-            }
-            // Temporarily install our completions on the task so
-            // io_scope_cancel_and_wait_internal can swap-and-cancel them.
-            let task_state = TaskState::get();
-            let task = task_state.get_current_task();
-            let outer = task.replace_io_scope_completions(Some(completions));
-            drop(task_state);
-            io_scope_cancel_and_wait_internal(outer);
-        }
-    }
-}
-
 pin_project_lite::pin_project! {
     /// Future returned by [`io_scope`]. Installs its completions list into
     /// the task only while the inner future is being polled, ensuring that
@@ -1979,35 +1963,21 @@ impl<F: Future> Future for IoScopeFuture<F> {
         // of the inner poll. Any I/O initiated by the inner future will be
         // registered into this list. Drop TaskState before polling to avoid
         // recursive borrow panics.
-        let outer = {
-            let task_state = TaskState::get();
-            let task = task_state.get_current_task();
-            task.replace_io_scope_completions(this.completions.0.take())
-        };
-
+        let task = TaskState::get().get_current_task();
+        let outer = task.replace_io_scope_completions(this.completions.0.take());
         let result = this.inner.poll(cx);
+        this.completions.0 = task.replace_io_scope_completions(outer);
 
         match result {
             Poll::Ready(result) => {
-                // The inner future completed. Cancel all I/O captured by this
-                // scope and restore the outer scope's completions.
-                io_scope_cancel_and_wait_internal(outer);
+                this.completions.cancel_and_wait();
 
                 Poll::Ready(match result {
                     Ok(val) => val,
                     Err(e) => std::panic::resume_unwind(e),
                 })
             }
-            Poll::Pending => {
-                // Swap our completions back from the task so that sibling
-                // futures (e.g., in a join!) don't have their I/O captured
-                // by this scope.
-                let task_state = TaskState::get();
-                let task = task_state.get_current_task();
-                this.completions.0 = task.replace_io_scope_completions(outer);
-
-                Poll::Pending
-            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -2181,7 +2151,9 @@ pub fn virtual_clock_enable(enabled: bool) {
             ));
         }
     } else {
-        task_state.clock = None;
+        let clock = task_state.clock.take();
+        drop(task_state);
+        drop(clock);
     }
 }
 
@@ -2360,11 +2332,12 @@ pub fn virtual_clock_set_idle_advance(
     f: impl FnMut(std::time::Instant, Option<std::time::Instant>) -> Option<std::time::Duration>
     + 'static,
 ) {
-    TaskState::get()
+    let retired = TaskState::get()
         .clock
         .as_mut()
         .expect("virtual clock not enabled; call virtual_clock_enable(true) first")
         .set_idle_advance_fn(Some(Box::new(f)));
+    drop(retired);
 }
 
 /// Removes the idle advance callback, stopping automatic time advancement
@@ -2380,11 +2353,12 @@ pub fn virtual_clock_set_idle_advance(
 /// Panics if the virtual clock is not enabled.
 #[cfg(feature = "virtual-clock")]
 pub fn virtual_clock_clear_idle_advance() {
-    TaskState::get()
+    let retired = TaskState::get()
         .clock
         .as_mut()
         .expect("virtual clock not enabled; call virtual_clock_enable(true) first")
         .set_idle_advance_fn(None);
+    drop(retired);
 }
 
 /// Returns `true` if an idle advance callback is currently installed.

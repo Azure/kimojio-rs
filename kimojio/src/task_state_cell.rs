@@ -55,6 +55,13 @@ pub struct TaskStateCellRef<'a> {
 }
 
 impl<'a> TaskStateCellRef<'a> {
+    /// Release the borrow while `f` runs so it can re-enter the runtime.
+    pub fn with_borrow_released<T>(self, f: impl FnOnce() -> T) -> (Self, T) {
+        let cell = self.into_inner();
+        let result = f();
+        (cell.borrow_mut(), result)
+    }
+
     pub fn into_inner(self) -> &'a TaskStateCell {
         self.value
     }

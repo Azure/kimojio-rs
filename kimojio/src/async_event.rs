@@ -20,7 +20,7 @@
 //! }
 //! ```
 
-use crate::task::{Task, TaskReadyState, TaskState};
+use crate::task::{Task, TaskState};
 use crate::tracing::Events;
 use crate::{CanceledError, MutInPlaceCell, TimeoutError, operations};
 use futures::future::FusedFuture;
@@ -387,7 +387,7 @@ impl TaskSource {
 
 impl WaitSource for TaskSource {
     fn is_complete(&self) -> bool {
-        self.task.get_state() == TaskReadyState::Complete
+        self.task.lifecycle.is_complete()
     }
 
     fn wake_all(&self) {

@@ -520,6 +520,38 @@ mod test {
         });
     }
 
+    #[cfg(feature = "virtual-clock")]
+    #[test]
+    fn shutdown_cancels_pending_io_held_by_idle_callback() {
+        let (fd, _peer) = crate::pipe::bipipe();
+        let completion = crate::run(0, async move {
+            let (started, setup) = futures::channel::oneshot::channel();
+            let read = async move {
+                let mut buf = [0; 1];
+                let mut io = operations::read(&fd, &mut buf);
+                assert!(futures::poll!(&mut io).is_pending());
+                assert!(started.send(io.handle.clone().unwrap()).is_ok());
+                io.await
+            };
+            let task = operations::spawn_task(futures::future::select(
+                Box::pin(read),
+                std::future::ready(()),
+            ));
+            task.wait().await.unwrap();
+            operations::virtual_clock_enable(true);
+            operations::virtual_clock_set_idle_advance(move |_, _| {
+                let _ = &task;
+                None
+            });
+            setup.await.unwrap()
+        })
+        .unwrap()
+        .unwrap();
+        completion.state.use_mut(|state| {
+            assert!(matches!(state, crate::CompletionState::Terminated));
+        });
+    }
+
     #[crate::test]
     async fn unpolled_close_releases_descriptor() {
         let (fd, peer) = crate::pipe::bipipe();

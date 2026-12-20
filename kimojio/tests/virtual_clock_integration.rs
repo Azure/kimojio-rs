@@ -86,6 +86,63 @@ async fn timeout_at_with_long_timeout_allows_inner_to_complete() {
 // ── P5: Drop cancellation ────────────────────────────────────────────
 
 #[kimojio::test]
+async fn detaching_an_old_sleep_does_not_cancel_a_replacement_timer() {
+    operations::virtual_clock_enable(true);
+    let task = operations::spawn_task(futures::future::select(
+        Box::pin(operations::sleep(Duration::from_secs(60))),
+        std::future::ready(()),
+    ));
+    task.wait().await.unwrap();
+    assert_eq!(operations::virtual_clock_pending_timers(), 1);
+
+    operations::virtual_clock_enable(false);
+    operations::virtual_clock_enable(true);
+    let mut replacement = pin!(operations::sleep(Duration::from_secs(1)));
+    assert!(operations::poll_once(replacement.as_mut()).await.is_none());
+    drop(task);
+    assert_eq!(operations::virtual_clock_advance(Duration::from_secs(1)), 1);
+    replacement.await.unwrap();
+}
+
+#[kimojio::test]
+async fn old_sleep_registers_again_on_a_replacement_clock() {
+    operations::virtual_clock_enable(true);
+    let mut old = pin!(operations::sleep(Duration::from_secs(60)));
+    assert!(operations::poll_once(old.as_mut()).await.is_none());
+
+    operations::virtual_clock_enable(false);
+    operations::virtual_clock_enable(true);
+    let mut replacement = pin!(operations::sleep(Duration::from_secs(1)));
+    assert!(operations::poll_once(replacement.as_mut()).await.is_none());
+    assert!(operations::poll_once(old.as_mut()).await.is_none());
+    assert_eq!(operations::virtual_clock_pending_timers(), 2);
+    old.as_mut().cancel();
+    assert_eq!(operations::virtual_clock_advance(Duration::from_secs(1)), 1);
+}
+
+#[test]
+#[allow(clippy::async_yields_async)]
+fn canceling_a_sleep_from_a_previous_run_leaves_the_new_timer_alone() {
+    let mut old = kimojio::run(0, async {
+        operations::virtual_clock_enable(true);
+        let mut sleep = Box::pin(operations::sleep(Duration::from_secs(60)));
+        assert!(operations::poll_once(sleep.as_mut()).await.is_none());
+        sleep
+    })
+    .unwrap()
+    .unwrap();
+    kimojio::run(0, async move {
+        operations::virtual_clock_enable(true);
+        let mut replacement = pin!(operations::sleep(Duration::from_secs(1)));
+        assert!(operations::poll_once(replacement.as_mut()).await.is_none());
+        old.as_mut().cancel();
+        assert_eq!(operations::virtual_clock_advance(Duration::from_secs(1)), 1);
+    })
+    .unwrap()
+    .unwrap();
+}
+
+#[kimojio::test]
 async fn drop_sleep_cancels_timer() {
     operations::virtual_clock_enable(true);
     {

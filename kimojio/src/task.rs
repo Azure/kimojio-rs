@@ -36,16 +36,21 @@ pub const IO_URING_SUBMISSION_ENTRIES: usize = 128;
 /// The maximum number of completion pool entries that can be pooled for re-use.
 pub const MAX_COMPLETION_POOL_ENTRIES: usize = 4096;
 
-// `TaskReadyState` is used to represent the next task in the list for ready
-// tasks, or the desired next action to do to the task for executing tasks.
+/// How the scheduler should treat a task. A wake or abort can change this
+/// state before the current poll returns.
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(u8)]
 pub enum TaskReadyState {
     Unknown = 0,
+    /// Queued for a poll, possibly by a self-wake.
     Ready = 1,
+    /// Dequeued for the current poll.
     Running = 2,
+    /// Waiting for a wake with no queue entry.
     Suspend = 3,
+    /// Cancellation requested but not yet processed.
     Aborted = 4,
+    /// Never poll again, even if a stale queue entry remains.
     Complete = 5,
 }
 

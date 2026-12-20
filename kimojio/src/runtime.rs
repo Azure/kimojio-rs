@@ -45,6 +45,7 @@ fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateC
     let mut task_state = if complete {
         TaskState::complete_task(task_state_ref, &task)
     } else {
+        // A task keeps its priority only until it returns Pending, even on a self-wake.
         task.high_priority.set(false);
         task_state_ref.borrow_mut()
     };
@@ -211,9 +212,8 @@ fn drop_completed_tasks(mut task_state: TaskStateCellRef<'_>) -> TaskStateCellRe
     // Result destructors can borrow TaskState and make other tasks runnable.
     if !task_state.completed_tasks.is_empty() {
         let mut completed_tasks = std::mem::take(&mut task_state.completed_tasks);
-        let task_state_cell = task_state.into_inner();
-        completed_tasks.clear();
-        task_state = task_state_cell.borrow_mut();
+        (task_state, ()) = task_state.with_borrow_released(|| completed_tasks.clear());
+        // Reuse the queue's allocation on the next pass.
         task_state.completed_tasks = completed_tasks;
     }
 
@@ -492,39 +492,40 @@ impl Runtime {
                     let next = clock.next_deadline();
                     (cb, now, next)
                 };
-                let cell = task_state.into_inner();
-                let advance_duration = cb(now, next_deadline);
-                task_state = cell.borrow_mut();
+                let advance_duration;
+                (task_state, advance_duration) =
+                    task_state.with_borrow_released(|| cb(now, next_deadline));
 
-                // The callback may have replaced itself or disabled the clock.
-                // Its captures can re-enter the runtime when dropped.
+                // Restore the callback unless it replaced or cleared itself, or
+                // disabled the clock. Drop its captures outside the runtime borrow.
                 let retired = match task_state.clock.as_mut() {
                     Some(clock) => clock.restore_idle_advance_fn(cb),
                     None => Some(cb),
                 };
-                let was_replaced = retired.is_some() && task_state.clock.is_some();
+                let idle_callback_retired = retired.is_some();
                 if let Some(retired) = retired {
-                    let cell = task_state.into_inner();
-                    drop(retired);
-                    task_state = cell.borrow_mut();
+                    (task_state, ()) = task_state.with_borrow_released(|| drop(retired));
                 }
 
                 if let Some(dur) = advance_duration.filter(|d| !d.is_zero()) {
                     if let Some(clock) = task_state.clock.as_mut() {
                         let (_, wakers) = clock.advance(dur);
-                        let cell = task_state.into_inner();
-                        for w in wakers {
-                            w.wake();
-                        }
-                        task_state = cell.borrow_mut();
+                        (task_state, ()) = task_state.with_borrow_released(|| {
+                            for w in wakers {
+                                w.wake();
+                            }
+                        });
                     }
                     idle_advance_active = true;
                     continue;
                 }
-                // Callback returned None or Duration::ZERO — don't spin.
-                // But if the callback was replaced during invocation, the new
-                // callback should get a chance: re-arm so it runs next iteration.
-                idle_advance_active = was_replaced;
+                // Don't spin on a callback that returned None or zero. Its
+                // destructor may have installed a new clock and callback.
+                idle_advance_active = idle_callback_retired
+                    && task_state
+                        .clock
+                        .as_ref()
+                        .is_some_and(|c| c.has_idle_advance_fn());
             }
         }
 
@@ -693,6 +694,33 @@ mod test {
             retire();
             assert!(dropped.get());
         }
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
+    async fn retired_callback_can_install_a_new_clock_and_callback() {
+        // Create the timeout before enabling virtual time so a missed wake fails the test.
+        let timeout = operations::sleep(std::time::Duration::from_secs(2));
+        let ready = Rc::new(AsyncEvent::new());
+        let guard = scopeguard::guard(ready.clone(), |wake| {
+            operations::virtual_clock_enable(true);
+            operations::virtual_clock_set_idle_advance(move |_, _| {
+                wake.set();
+                None
+            });
+        });
+        operations::virtual_clock_enable(true);
+        operations::virtual_clock_set_idle_advance(move |_, _| {
+            let _ = &guard;
+            operations::virtual_clock_enable(false);
+            None
+        });
+
+        match futures::future::select(ready.wait(), timeout).await {
+            futures::future::Either::Left((result, _)) => result.unwrap(),
+            futures::future::Either::Right(_) => panic!("replacement callback did not run"),
+        }
+        operations::virtual_clock_enable(false);
     }
 
     #[cfg(feature = "virtual-clock")]

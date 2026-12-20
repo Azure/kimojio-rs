@@ -11,8 +11,19 @@ use std::{
 use super::{FutureOrResult, TaskFuture, TaskReadyState};
 use crate::MutInPlaceCell;
 
-/// Scheduling and detachment can change while the future is borrowed by poll.
-/// Only a completed, detached task can release its storage.
+/// Tracks whether the runtime should poll the task and who can claim its result.
+///
+/// A task can wake itself or drop its own handle while `poll` holds a mutable
+/// borrow of the future. A single enum containing the future would require a
+/// second borrow to record either change. Separate cells let both operations
+/// leave the pinned future alone.
+///
+/// The fields can represent invalid combinations, so only this module changes
+/// them. A task that can still run must have storage, even when detached.
+/// Completion alone must keep the result available to the joiner. Once both
+/// `finish` and `detach` have run, in either order, `active_state` must be
+/// `None`: a retained waker can keep the task alive but cannot claim its result.
+/// Taking a result through the handle consumes the value, not the storage.
 pub(crate) struct TaskLifecycle {
     ready: Cell<TaskReadyState>,
     detached: Cell<bool>,
@@ -40,16 +51,20 @@ impl TaskLifecycle {
     #[must_use]
     pub(super) fn schedule(&self) -> bool {
         match self.state() {
+            // A running task can queue its next poll before returning Pending.
             TaskReadyState::Running | TaskReadyState::Suspend => {
                 self.ready.set(TaskReadyState::Ready);
                 true
             }
+            // Coalesce duplicate wakes and ignore late I/O completions.
             TaskReadyState::Ready | TaskReadyState::Aborted | TaskReadyState::Complete => false,
             TaskReadyState::Unknown => unreachable!(),
         }
     }
 
-    /// Only suspended tasks need a new queue entry to process cancellation.
+    /// Cancellation runs in the target task's context. A running task handles
+    /// it when poll returns, and a ready task already has a queue entry.
+    /// Returns true only for a suspended task that needs to be queued.
     #[must_use]
     pub(super) fn abort(&self) -> bool {
         match self.state() {
@@ -98,7 +113,9 @@ impl TaskLifecycle {
     }
 
     fn abort_with(&self, message: &'static str) {
-        // The placeholder only returns an error, never a value of the erased output type.
+        // Give the joiner the same error as a caught panic without panicking.
+        // We can use Pending<()> in place of the original future type because
+        // Err never writes () into the caller's output storage.
         let failed = TaskFuture::<std::future::Pending<()>>::Result {
             result: Some(Err(Box::new(message))),
         };
@@ -122,6 +139,7 @@ impl TaskLifecycle {
 
     fn discard_unclaimed_result(&self) {
         if self.detached.get() && self.is_complete() {
+            // Remove the result before its destructor can re-enter the runtime.
             let result = self.active_state.use_mut(Option::take);
             drop(result);
         }

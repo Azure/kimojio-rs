@@ -9,7 +9,7 @@ use rustix_uring::Errno;
 use crate::{
     Completion, CompletionState, OwnedFd, RuntimeHandle,
     configuration::{BusyPoll, Configuration, ExitBehavior},
-    task::{FutureOrResult, Task, TaskReadyState, TaskState},
+    task::{Task, TaskReadyState, TaskState},
     task_ref::create_waker,
     task_state_cell::TaskStateCellRef,
     timer::Timer,
@@ -402,6 +402,17 @@ impl Runtime {
             tenant_id,
         );
 
+        // A destructor can panic during cancellation. Release the loop's borrow
+        // and tear down pending I/O before propagating that panic to the caller.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_loop(task_state, &task);
+            task.result()
+        }));
+        Self::shutdown();
+        outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    fn run_loop(&self, mut task_state: TaskStateCellRef<'_>, task: &Task) {
         let (mut cool_down_time, poll_duration_ticks) = match self.busy_poll {
             BusyPoll::Never => (0, None),
             BusyPoll::Always => (0, None),
@@ -533,21 +544,12 @@ impl Runtime {
 
         task_state.enter_stats.report("enter_stats     ");
         task_state.enter_stats_wait.report("enter_stats_wait");
+    }
 
-        let result = task.result();
-
-        // Runtime shutdown teardown.
-        //
-        // iterate every Task in `task_state.tasks` (which transitively reaches
-        // all Rc<Task>s — the ready queues and any waker-held Rc<Task>s all
-        // reference tasks registered here) and replace each task's future with
-        // a shutdown sentinel. Dropping the original future (via the
-        // std::mem::replace) happens while the io_uring rings are still alive,
-        // so any inner RingFuture::Drop can successfully cancel and drain its
-        // pending I/O. After the swap every task holds a `ShutdownFuture` that
-        // can never resume any I/O and whose `result()` reports a shutdown
-        // panic if queried.
-
+    fn shutdown() {
+        // Drop pending futures while the rings can still cancel and drain I/O.
+        // Surviving handles retain a shutdown error instead of a live future.
+        let task_state = TaskState::get();
         let tasks_snapshot: Vec<Rc<Task>> =
             task_state.tasks.iter().map(|(_, t)| t.clone()).collect();
         drop(task_state);
@@ -568,15 +570,7 @@ impl Runtime {
                 TaskState::get().current_task = None;
             });
 
-            // `std::mem::replace` returns the old future as the closure's
-            // output; we drop it *after* `use_mut` releases its recursion
-            // guard. RingFuture::Drop inside the old future only touches
-            // TaskState (not Task::active_state) so there is no re-entrant
-            // borrow of this cell.
-            let old_future = other_task
-                .active_state
-                .use_mut(|state| std::mem::replace(state, ShutdownFuture::new_pinned()));
-            drop(old_future);
+            other_task.abort_with("task aborted: runtime shutdown while I/O or wait was pending");
         }
         drop(tasks_snapshot);
 
@@ -590,55 +584,6 @@ impl Runtime {
         let old_state = std::mem::take(&mut *task_state);
         drop(task_state);
         drop(old_state);
-
-        result
-    }
-}
-
-/// A no-op [`FutureOrResult`] used to replace a task's future during runtime
-/// shutdown. Swapping in a `ShutdownFuture` causes the task's real future
-/// (and any in-flight I/O inside it) to be dropped while the io_uring rings
-/// are still alive, and guarantees that any surviving `TaskHandle::result()`
-/// call produces a well-formed `Some(Err(_))` "panic" result rather than
-/// reading through freed memory.
-struct ShutdownFuture {
-    // Pre-packaged panic value returned once from `result()` and `None`
-    // thereafter, matching `TaskFuture::<F>::Result`'s one-shot contract.
-    result: Option<Box<dyn std::any::Any + Send + 'static>>,
-}
-
-impl ShutdownFuture {
-    fn new_pinned() -> std::pin::Pin<Box<dyn FutureOrResult>> {
-        Box::pin(ShutdownFuture {
-            result: Some(Box::new(
-                "task aborted: runtime shutdown while I/O or wait was pending",
-            )),
-        })
-    }
-}
-
-// ShutdownFuture has no self-referential state, so pinning is a no-op.
-impl Unpin for ShutdownFuture {}
-
-impl FutureOrResult for ShutdownFuture {
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<()> {
-        // The runtime never polls tasks after the event loop has exited, and
-        // this sentinel is only installed during that teardown. A poll here
-        // would indicate a logic bug elsewhere.
-        panic!("ShutdownFuture must not be polled");
-    }
-
-    unsafe fn result(
-        self: std::pin::Pin<&mut Self>,
-        _out_value: *mut (),
-    ) -> Option<Result<(), Box<dyn std::any::Any + Send + 'static>>> {
-        // We never write to `out_value`, so the caller's `F::Output` type
-        // does not need to match anything in particular — the soundness of
-        // `Task::result::<T>()` is preserved for every `T`.
-        std::pin::Pin::into_inner(self).result.take().map(Err)
     }
 }
 
@@ -647,6 +592,64 @@ mod test {
     use std::rc::Rc;
 
     use crate::{AsyncEvent, Errno, TaskHandleError, configuration::BusyPoll, operations};
+
+    #[test]
+    fn abort_cleanup_panic_unwinds_the_runtime() {
+        let panic = std::panic::catch_unwind(|| {
+            let _ = crate::run(0, async {
+                let (started, ready) = futures::channel::oneshot::channel();
+                let child = operations::spawn_task(async move {
+                    let _guard = scopeguard::guard((), |_| panic!("panic during abort cleanup"));
+                    started.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                });
+                ready.await.unwrap();
+                child.abort();
+                let _ = child.await;
+            });
+        })
+        .unwrap_err();
+        assert_eq!(
+            *panic.downcast::<&str>().unwrap(),
+            "panic during abort cleanup"
+        );
+        assert_eq!(super::TaskState::get().get_task_count(), 0);
+        assert!(super::TaskState::get().current_task.is_none());
+        assert_eq!(crate::run(0, async { 42 }).unwrap().unwrap(), 42);
+    }
+
+    #[crate::test]
+    async fn self_abort_finishes_at_the_poll_boundary() {
+        for wake_first in [false, true] {
+            let handle = Rc::new(std::cell::OnceCell::<operations::TaskHandle<u32>>::new());
+            let own_handle = handle.clone();
+            let (returned, check_return) = futures::channel::oneshot::channel();
+            let child = operations::spawn_task(async move {
+                if wake_first {
+                    std::future::poll_fn(|cx| {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                }
+                own_handle.get().unwrap().abort();
+                returned.send(()).unwrap();
+                if !wake_first {
+                    std::future::pending::<()>().await;
+                }
+                42
+            });
+            assert!(handle.set(child).is_ok());
+            check_return
+                .await
+                .expect("abort must not unwind the running task");
+            let child = Rc::into_inner(handle).unwrap().into_inner().unwrap();
+            let Err(TaskHandleError::Panic(payload)) = child.await else {
+                panic!("self-abort must override the poll result");
+            };
+            assert_eq!(*payload.downcast::<&str>().unwrap(), "Task aborted");
+        }
+    }
 
     #[crate::test]
     async fn task_spawn_panic_test() {

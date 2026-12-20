@@ -449,21 +449,6 @@ impl<Source: WaitSource> Future for WaitFuture<Source> {
         // Note: do not keep TaskState around when possibly calling wake below.
         let current_task = TaskState::get().get_current_task();
 
-        let current_task_state = current_task.get_state();
-        if current_task_state == TaskReadyState::Aborted {
-            // If we were aborted while suspended waiting, then this is a good
-            // time to detect that and panic.
-
-            // It is possible that the task is still in the waiting tasks list
-            // because poll was called for a reason other than this task being
-            // woken. To be on the safe side, we will wake all waiters.
-            if let Some(source) = &self.source {
-                source.wake_all();
-            }
-
-            panic!("Task aborted");
-        }
-
         if let Some(source) = &self.source {
             if source.is_complete() {
                 Poll::Ready(Ok(self.get_mut().source.take().unwrap()))

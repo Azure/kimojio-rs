@@ -64,8 +64,17 @@ impl AsyncSemaphore {
     }
 
     /// Releases a token back to the semaphore, waking one waiting task if any.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the semaphore already has `usize::MAX` tokens.
     pub fn release(&self) {
-        self.tokens.set(self.tokens.get() + 1);
+        let count = self
+            .tokens
+            .get()
+            .checked_add(1)
+            .expect("semaphore token count overflow");
+        self.tokens.set(count);
         self.available.set_wake_one();
     }
 }
@@ -75,6 +84,22 @@ mod test {
     use std::{cell::Cell, rc::Rc};
 
     use crate::{AsyncEvent, AsyncSemaphore, operations, run_test};
+
+    #[crate::test]
+    async fn last_permit_blocks_until_release() {
+        let semaphore = AsyncSemaphore::new(1);
+        semaphore.acquire().await.unwrap();
+        let mut waiting = std::pin::pin!(semaphore.acquire());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        semaphore.release();
+        assert_eq!(futures::poll!(waiting), std::task::Poll::Ready(Ok(())));
+    }
+
+    #[test]
+    #[should_panic(expected = "semaphore token count overflow")]
+    fn release_cannot_wrap_the_count_to_zero() {
+        AsyncSemaphore::new(usize::MAX).release();
+    }
 
     #[test]
     fn semaphore_test() {

@@ -1225,6 +1225,28 @@ mod tests {
     }
 
     #[test]
+    fn escaped_keys_and_unknown_scalars_preserve_the_next_member() {
+        let json = r#"{"version":2,"parameters":{"extra":"a\nb","active":true,"addr\u0065sses":[],"nam\u0065":"example.com"}}"#;
+        assert_eq!(decode(json), [Item::Name("example.com")]);
+    }
+
+    #[test]
+    fn missing_member_reports_the_byte_offset_after_the_reply() {
+        let json = r#"{"name":"café"}"#;
+        let error = ResolveHostnameReply::new(json)
+            .drive(&mut Record::default())
+            .unwrap_err();
+        assert_eq!(error.offset(), json.len());
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the reply was missing a required member at byte {}",
+                json.len()
+            )
+        );
+    }
+
+    #[test]
     fn method_error_is_reported() {
         let json = r#"{"error":"io.systemd.Resolve.NoSuchResourceRecord","parameters":{}}"#;
         assert_eq!(

@@ -75,8 +75,8 @@ pub trait PrefixBuffer {
     /// TODO: enforce with asserts
     fn reserve(&mut self, size: usize) -> &mut [u8];
 
-    /// Returns the specified number of bytes to prefix position. `amount`
-    /// must be less than what is returned by `available`.
+    /// Returns the first `amount` initialized bytes to the prefix.
+    /// `amount` must not exceed `len()`.
     fn take(&mut self, amount: usize);
 
     /// `view` allows you to create a PrefixBuffer to pass to a function
@@ -202,7 +202,7 @@ impl PrefixBuffer for BufferView<'_> {
 
     fn take(&mut self, amount: usize) {
         assert!(
-            self.head + amount <= self.data.len(),
+            amount <= self.len(),
             "You can only take as much as you have"
         );
         self.head += amount;
@@ -247,14 +247,13 @@ impl<const SIZE: usize> StaticBuffer<SIZE> {
 
     /// Truncate the initialized portion of the buffer to `size`.
     pub fn keep(&mut self, size: usize) {
-        let tail = self.head + size;
         assert!(
-            tail <= self.tail,
+            size <= self.len(),
             "You can only keep as much as you have. size is {} but len() is {}",
             size,
             self.len()
         );
-        self.tail = tail;
+        self.tail = self.head + size;
     }
 }
 
@@ -294,7 +293,7 @@ impl<const SIZE: usize> PrefixBuffer for StaticBuffer<SIZE> {
 
     fn take(&mut self, amount: usize) {
         assert!(
-            self.head + amount <= self.tail,
+            amount <= self.len(),
             "You can only take as much as you have"
         );
         self.head += amount;
@@ -343,14 +342,13 @@ impl OwnedBuffer {
 
     /// Truncate the initialized portion of the buffer to `size`.
     pub fn keep(&mut self, size: usize) {
-        let tail = self.head + size;
         assert!(
-            tail <= self.tail,
+            size <= self.len(),
             "You can only keep as much as you have. size is {} but len() is {}",
             size,
             self.len()
         );
-        self.tail = tail;
+        self.tail = self.head + size;
     }
 }
 
@@ -390,7 +388,7 @@ impl PrefixBuffer for OwnedBuffer {
 
     fn take(&mut self, amount: usize) {
         assert!(
-            self.head + amount <= self.tail,
+            amount <= self.len(),
             "You can only take as much as you have"
         );
         self.head += amount;
@@ -409,6 +407,27 @@ impl PrefixBuffer for OwnedBuffer {
 #[cfg(test)]
 mod test {
     use crate::{BufferView, OwnedBuffer, StaticBuffer, prefix_buffer::PrefixBuffer};
+
+    #[test]
+    fn oversized_ranges_cannot_wrap_into_the_prefix() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut bytes = [0; 8];
+        let mut view = BufferView::with_prefix(&mut bytes, b"abc");
+        let mut owned = OwnedBuffer::with(8, b"abc");
+        let mut fixed = StaticBuffer::<8>::with(b"abc");
+        fn check_take(buffer: &mut impl PrefixBuffer) {
+            assert!(catch_unwind(AssertUnwindSafe(|| buffer.take(usize::MAX))).is_err());
+            assert_eq!(buffer.as_slice(), b"abc");
+        }
+        check_take(&mut view);
+        check_take(&mut owned);
+        check_take(&mut fixed);
+        assert!(catch_unwind(AssertUnwindSafe(|| owned.keep(usize::MAX))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| fixed.keep(usize::MAX))).is_err());
+        assert_eq!(owned.as_slice(), b"abc");
+        assert_eq!(fixed.as_slice(), b"abc");
+    }
 
     pub fn buffer_impl_tests<B: PrefixBuffer>(mut buffer: B, size: usize) {
         let assert_buffer = |buffer: &B, expected: &[u8]| {

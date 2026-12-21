@@ -85,8 +85,7 @@ impl<T> HandleTable<T> {
 
     /// Insert a value into the vector using a function to generate the value
     pub fn insert_fn(&mut self, value_fn: impl FnOnce(Index) -> T) -> Index {
-        self.requests += 1;
-        if let Some(index) = self.free_list {
+        let index = if let Some(index) = self.free_list {
             // Reuse slot from free list.
             let offset = index.0.get() - 1;
             let free = std::mem::replace(
@@ -110,7 +109,9 @@ impl<T> HandleTable<T> {
                 value: value_fn(index),
             });
             index
-        }
+        };
+        self.requests += 1;
+        index
     }
 
     /// Get a reference to a value by its index
@@ -394,6 +395,23 @@ mod test {
         // Test get with out-of-bounds index
         let out_of_bounds = Index(NonZeroUsize::new(100).unwrap());
         assert_eq!(handle_table.get(out_of_bounds), None);
+    }
+
+    #[test]
+    fn panicking_constructor_does_not_consume_a_slot() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut table = HandleTable::new();
+        for _ in 0..2 {
+            let failed = catch_unwind(AssertUnwindSafe(|| {
+                table.insert_fn(|_| panic!("construction failed"));
+            }));
+            assert!(failed.is_err());
+            assert!(table.is_empty());
+            let index = table.insert(42);
+            assert_eq!(table.len(), 1);
+            assert_eq!(table.remove(index), Some(42));
+        }
     }
 
     #[test]

@@ -168,10 +168,10 @@ mod test {
     }
 
     #[crate::test]
-    async fn oneshot_recv_and_send_dropped() {
-        let (tx, rx) = oneshot::<i32>();
-        drop(tx);
-        assert_eq!(rx.recv().await, Err(ChannelError::Closed));
+    async fn dropped_receiver_returns_unsent_value() {
+        let (tx, rx) = oneshot();
+        drop(rx);
+        assert_eq!(tx.send(String::from("unsent")), Err(String::from("unsent")));
     }
 
     #[crate::test]

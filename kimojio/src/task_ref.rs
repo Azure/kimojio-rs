@@ -167,6 +167,89 @@ mod tests {
     }
 
     #[crate::test]
+    async fn concurrent_wakes_of_one_task_keep_making_progress() {
+        use std::{sync::Barrier, time::Duration};
+
+        const WORKERS: usize = 4;
+        let start = Arc::new(Barrier::new(WORKERS));
+        let (published, messages) = mpsc::channel();
+        let mut senders = Vec::new();
+        let mut workers = Vec::new();
+        for _ in 0..WORKERS {
+            let (tx, rx) = mpsc::channel::<Waker>();
+            senders.push(tx);
+            let start = start.clone();
+            let published = published.clone();
+            workers.push(std::thread::spawn(move || {
+                for waker in rx {
+                    start.wait();
+                    published.send(()).unwrap();
+                    waker.wake();
+                }
+            }));
+        }
+
+        let task = spawn_task(async move {
+            for _ in 0..128 {
+                let mut remaining = 0;
+                poll_fn(|cx| {
+                    if remaining == 0 {
+                        remaining = WORKERS;
+                        for tx in &senders {
+                            tx.send(cx.waker().clone()).unwrap();
+                        }
+                        return Poll::Pending;
+                    }
+                    // Wakes may coalesce. Count messages, not polls.
+                    remaining -= messages.try_iter().count();
+                    if remaining == 0 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+        });
+        crate::operations::timeout_at(crate::clock_now() + Duration::from_secs(5), task)
+            .await
+            .expect("concurrent wakes stalled")
+            .unwrap();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    #[crate::test]
+    async fn abort_drops_future_on_owner_while_remote_thread_holds_waker() {
+        let owner = std::thread::current().id();
+        let (dropped, observed) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<Waker>();
+        let (ready, received) = futures::channel::oneshot::channel();
+        let (release, held) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let waker = rx.recv().unwrap();
+            ready.send(()).unwrap();
+            held.recv().unwrap();
+            drop(waker);
+        });
+        let task = spawn_task(async move {
+            let _guard = scopeguard::guard(dropped, |tx| {
+                tx.send(std::thread::current().id()).unwrap();
+            });
+            let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+            tx.send(waker).unwrap();
+            std::future::pending::<()>().await;
+        });
+        received.await.unwrap();
+        task.abort();
+        assert!(task.await.is_err());
+        assert_eq!(observed.try_recv().unwrap(), owner);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[crate::test]
     async fn self_wake_works_even_during_a_scheduler_borrow() {
         let mut polls = 0;
         poll_fn(|cx| {

@@ -484,6 +484,8 @@ impl Runtime {
                     .clock
                     .as_ref()
                     .is_some_and(|c| c.has_idle_advance_fn())
+                // Let the next nonblocking I/O pass dispatch pending notifications first.
+                && !task_state.remote_events.as_ref().is_some_and(|events| events.has_pending())
             {
                 let (mut cb, now, next_deadline) = {
                     let clock = task_state.clock.as_mut().unwrap();
@@ -579,6 +581,21 @@ mod test {
     use std::rc::Rc;
 
     use crate::{AsyncEvent, Errno, TaskHandleError, configuration::BusyPoll, operations};
+
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
+    async fn remote_wake_precedes_idle_advance() {
+        use std::time::Duration;
+
+        operations::virtual_clock_enable(true);
+        operations::virtual_clock_set_idle_advance(|_, _| Some(Duration::from_secs(1)));
+        let start = operations::virtual_clock_now();
+        let (tx, mut rx) = operations::remote_event();
+        drop(operations::spawn_task(async move { tx.notify().unwrap() }));
+        rx.wait().await.unwrap();
+        assert_eq!(operations::virtual_clock_now(), start);
+        operations::virtual_clock_enable(false);
+    }
 
     #[crate::test]
     async fn retained_waker_does_not_keep_detached_result_alive() {

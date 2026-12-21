@@ -88,8 +88,7 @@ impl AsyncEvent {
     /// waiter will be woken. If a waiter is polled for any reason and it finds
     /// the event in the right state then it will proceed anyway.
     pub fn set_wake_one(&self) {
-        self.state.set(true);
-        self.waiting_tasks.wake_one();
+        self.set_wake_n(1)
     }
 
     /// Set the state of the event to "set" and wake up to at most `count`
@@ -176,8 +175,7 @@ impl AsyncEvent {
         }
     }
 
-    /// Returns true if any tasks are waiting on this event. This is can be used
-    /// in advanced use cases for optimization.
+    #[cfg(test)]
     pub(crate) fn any_waiting(&self) -> bool {
         self.waiting_tasks.any_waiting()
     }

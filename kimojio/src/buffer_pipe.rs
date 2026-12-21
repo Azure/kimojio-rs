@@ -147,7 +147,7 @@ impl BufferStream {
     }
 
     async fn try_read(&self, buffer: &mut [u8], deadline: Option<Instant>) -> Result<usize, Errno> {
-        self.read_ready.wait().await?;
+        self.read_ready.wait_with_deadline(deadline).await?;
 
         let mut state = self.state.lock_with_deadline(deadline).await?;
 
@@ -168,8 +168,6 @@ impl BufferStream {
     async fn read(&self, buffer: &mut [u8], deadline: Option<Instant>) -> Result<(), Errno> {
         let mut read_len = 0;
         while read_len < buffer.len() {
-            self.read_ready.wait_with_deadline(deadline).await?;
-
             let len = self.try_read(&mut buffer[read_len..], deadline).await?;
             if len == 0 {
                 return Err(Errno::from_raw_os_error(crate::EPIPE));
@@ -362,6 +360,20 @@ mod test {
         drop(last_peer);
 
         assert_eq!(Poll::Ready(Ok(0)), futures::poll!(read.as_mut()));
+    }
+
+    #[crate::test]
+    async fn try_read_honors_deadline_and_leaves_pipe_usable() {
+        let (mut reader, mut writer) = BufferPipe::new();
+        let mut byte = [0];
+        let deadline = Some(crate::clock_now());
+        assert_eq!(
+            futures::poll!(pin!(reader.try_read(&mut byte, deadline))),
+            Poll::Ready(Err(Errno::TIMEDOUT))
+        );
+        writer.write(b"x", None).await.unwrap();
+        assert_eq!(reader.try_read(&mut byte, deadline).await, Ok(1));
+        assert_eq!(byte, *b"x");
     }
 
     #[crate::test]

@@ -178,6 +178,16 @@ mod test {
     }
 
     #[crate::test]
+    async fn timed_wait_can_acquire_after_release() {
+        let lock = AsyncLock::new(42);
+        let guard = lock.lock().await.unwrap();
+        let mut waiting = std::pin::pin!(lock.lock_with_timeout(Some(Duration::from_secs(60))));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(guard);
+        assert_eq!(*waiting.await.unwrap(), 42);
+    }
+
+    #[crate::test]
     async fn async_timeout_test() {
         let l = Rc::new(AsyncLock::new(0));
         let l2 = l.clone();

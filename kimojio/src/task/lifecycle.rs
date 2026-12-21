@@ -109,7 +109,13 @@ impl TaskLifecycle {
     }
 
     pub(crate) fn shutdown(&self) {
-        self.abort_with("task aborted: runtime shutdown while I/O or wait was pending");
+        let reason = if self.state() == TaskReadyState::Aborted {
+            "Task aborted"
+        } else {
+            "task aborted: runtime shutdown while I/O or wait was pending"
+        };
+        self.abort_with(reason);
+        self.finish();
     }
 
     fn abort_with(&self, message: &'static str) {

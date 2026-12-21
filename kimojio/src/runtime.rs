@@ -541,30 +541,27 @@ impl Runtime {
     fn shutdown() {
         // Drop pending futures while the rings can still cancel and drain I/O.
         // Surviving handles retain a shutdown error instead of a live future.
-        let task_state = TaskState::get();
-        let tasks_snapshot: Vec<Rc<Task>> =
-            task_state.tasks.iter().map(|(_, t)| t.clone()).collect();
-        drop(task_state);
+        let mut task_state = TaskState::get();
 
-        for other_task in &tasks_snapshot {
-            // Set `current_task` to the task whose future is about to be
-            // dropped. Diagnostics emitted from its RingFuture::Drop (e.g.
-            // the `FutureCanceled` trace event) then attribute correctly
-            // to this task's task_index / activity_id, and any future code
-            // that assumes `current_task` is Some in a drop path continues
-            // to work. A scopeguard ensures we always clear it afterwards,
-            // even if dropping the old future panics.
-            {
-                let mut ts = TaskState::get();
-                ts.current_task = Some(other_task.clone());
+        // Destructors can spawn tasks. Give them the same shutdown result
+        // in the next batch without ever returning to the polling loop.
+        while !task_state.tasks.is_empty() {
+            let tasks = std::mem::take(&mut task_state.tasks);
+            drop(task_state);
+            for (_, other_task) in tasks.iter() {
+                // Attribute I/O cancellation to its task. A destructor panic
+                // unwinds the runtime, but must not leave current_task set.
+                TaskState::get().current_task = Some(other_task.clone());
+                let _restore_current_task = scopeguard::guard((), |_| {
+                    TaskState::get().current_task = None;
+                });
+
+                other_task.lifecycle.shutdown();
+                other_task.joining_tasks.wake_all();
             }
-            let _restore_current_task = scopeguard::guard((), |_| {
-                TaskState::get().current_task = None;
-            });
-
-            other_task.lifecycle.shutdown();
+            drop(tasks);
+            task_state = TaskState::get();
         }
-        drop(tasks_snapshot);
 
         // At this point no task in `task_state.tasks` has a future that can
         // still be holding pending borrowed-buffer I/O, so it is safe to
@@ -572,7 +569,6 @@ impl Runtime {
         // We must still be careful to release our task_state borrow before
         // dropping `old_state`, because arbitrary Drop code may re-enter
         // TaskState::get().
-        let mut task_state = TaskState::get();
         let old_state = std::mem::take(&mut *task_state);
         drop(task_state);
         drop(old_state);
@@ -627,6 +623,56 @@ mod test {
             ));
             saved.take().unwrap().wake();
         }
+    }
+
+    #[test]
+    fn shutdown_drops_tasks_spawned_by_destructors_without_polling() {
+        use std::cell::Cell;
+
+        let configuration = crate::Configuration::new()
+            .set_exit_behavior(crate::configuration::ExitBehavior::WhenMainTaskCompletes);
+        let spawned = Rc::new(Cell::new(None));
+        let polled = Rc::new(Cell::new(false));
+        let dropped = Rc::new(Cell::new(false));
+        let slot = spawned.clone();
+        let ran = polled.clone();
+        let finished = dropped.clone();
+        crate::run_with_configuration(
+            0,
+            async move {
+                let guard = scopeguard::guard((), move |_| {
+                    let child_guard = scopeguard::guard((), move |_| finished.set(true));
+                    slot.set(Some(operations::spawn_task(async move {
+                        let _guard = child_guard;
+                        ran.set(true);
+                        std::future::pending::<()>().await;
+                    })));
+                });
+                drop(operations::spawn_task(async move {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                }));
+            },
+            configuration,
+        )
+        .unwrap()
+        .unwrap();
+
+        let child = spawned.take().unwrap();
+        assert!(!polled.get());
+        assert!(dropped.get());
+        assert!(child.is_complete());
+        crate::run(0, async move {
+            let Err(TaskHandleError::Panic(payload)) = child.await else {
+                panic!("expected shutdown error");
+            };
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"task aborted: runtime shutdown while I/O or wait was pending")
+            );
+        })
+        .unwrap()
+        .unwrap();
     }
 
     #[test]
@@ -685,6 +731,73 @@ mod test {
             };
             assert_eq!(*payload.downcast::<&str>().unwrap(), "Task aborted");
         }
+    }
+
+    #[test]
+    fn shutdown_completes_surviving_handles() {
+        use futures::{FutureExt, future::FusedFuture};
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            task::{Context, Wake, Waker},
+        };
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let configuration = crate::Configuration::new()
+            .set_exit_behavior(crate::configuration::ExitBehavior::WhenMainTaskCompletes);
+        let handles = crate::run_with_configuration(
+            0,
+            async {
+                let aborted = operations::spawn_task(std::future::pending::<()>());
+                let pending = operations::spawn_task(std::future::pending::<()>());
+                operations::yield_io().await;
+                let handles = [aborted, pending].map(|handle| {
+                    let mut handle = Box::pin(handle);
+                    let count = Arc::new(WakeCount::default());
+                    let waker = Waker::from(count.clone());
+                    assert!(
+                        handle
+                            .poll_unpin(&mut Context::from_waker(&waker))
+                            .is_pending()
+                    );
+                    (handle, count)
+                });
+                handles[0].0.abort();
+                for (_, count) in &handles {
+                    assert_eq!(count.0.load(Ordering::Relaxed), 0);
+                }
+                handles
+            },
+            configuration,
+        )
+        .unwrap()
+        .unwrap();
+        crate::run(0, async move {
+            for ((mut handle, count), expected) in handles.into_iter().zip([
+                "Task aborted",
+                "task aborted: runtime shutdown while I/O or wait was pending",
+            ]) {
+                assert_eq!(count.0.load(Ordering::Relaxed), 1);
+                assert!(handle.is_complete());
+                let Err(TaskHandleError::Panic(payload)) = handle.as_mut().await else {
+                    panic!("expected shutdown error");
+                };
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&expected));
+                assert!(handle.is_terminated());
+            }
+        })
+        .unwrap()
+        .unwrap();
     }
 
     #[cfg(feature = "virtual-clock")]

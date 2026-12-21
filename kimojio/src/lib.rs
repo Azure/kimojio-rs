@@ -50,6 +50,7 @@ pub mod tlscontext;
 pub mod tlsstream;
 mod tracing;
 mod uring_stats;
+mod user_data;
 #[cfg(feature = "virtual-clock")]
 pub(crate) mod virtual_clock;
 
@@ -94,6 +95,7 @@ use rustix_uring::opcode::AsyncCancel;
 use task::Task;
 pub use tracing::{EventEnvelope, Events, TraceConfiguration};
 pub use uring_stats::URingStats;
+use user_data::UserData;
 use uuid::Uuid;
 
 use crate::configuration::BusyPoll;
@@ -184,15 +186,18 @@ impl Completion {
         });
 
         if should_cancel {
-            let user_data_ptr = Rc::as_ptr(self) as *mut libc::c_void;
-            let user_data = io_uring_user_data::from_ptr(user_data_ptr);
+            // Match the original SQE without transferring a second reference.
+            let target = io_uring_user_data::from_ptr(Rc::as_ptr(self).cast_mut().cast());
             #[allow(clippy::useless_conversion)]
-            let entry = AsyncCancel::new(user_data).build().into();
+            let entry = AsyncCancel::new(target)
+                .build()
+                .user_data(UserData::TimeoutOrCancel.encode())
+                .into();
             if self.iopoll {
-                task_state.submit_poll(&[entry]);
+                task_state.ring_poll.submit(&[entry]);
                 task_state.stats.increment_in_flight_io_poll(1);
             } else {
-                task_state.submit(&[entry]);
+                task_state.ring.submit(&[entry]);
                 task_state.stats.increment_in_flight_io(1);
             }
         }

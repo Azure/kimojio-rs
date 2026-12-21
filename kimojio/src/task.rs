@@ -27,7 +27,7 @@ use lifecycle::TaskLifecycle;
 type IoUring = rustix_uring::IoUring<SQE, CQE>;
 
 use crate::{
-    Completion, EAGAIN, EBUSY, EINTR, HandleTable, Index,
+    Completion, EAGAIN, EBUSY, EINTR, HandleTable, Index, UserData,
     async_event::{WaitData, WaitList},
     mut_in_place_cell::MutInPlaceCell,
     task_ref::LocalWake,
@@ -299,8 +299,6 @@ pub struct Ring {
     saved_cqe: Option<CQE>,
 }
 
-const SEND_WAKE_TOKEN: u64 = 5;
-
 thread_local! {
     static WAKE_ISSUER: Cell<bool> = const { Cell::new(false) };
 }
@@ -350,11 +348,11 @@ impl Ring {
         let sqe = rustix_uring::opcode::MsgRingData::new(
             rustix_uring::types::Fd(destination.as_raw_fd()),
             0,
-            crate::remote_event::MSG_RING_TOKEN.into(),
+            UserData::IncomingMessage.encode(),
             None,
         )
         .build()
-        .user_data(SEND_WAKE_TOKEN);
+        .user_data(UserData::OutgoingMessage.encode());
         // SAFETY: no pointers; the ring pins the target until the source CQE.
         #[allow(clippy::useless_conversion)]
         if unsafe { self.inner.submission().push(&sqe.into()) }.is_err() {
@@ -366,7 +364,7 @@ impl Ring {
             return false;
         }
         match self.inner.completion().next() {
-            Some(cqe) if cqe.user_data().u64_() == SEND_WAKE_TOKEN => {
+            Some(cqe) if UserData::is_outgoing_message(cqe.user_data()) => {
                 self.wake_destination = None;
                 stats.decrement_in_flight_io(1);
                 cqe.result().is_ok()
@@ -430,10 +428,9 @@ impl Ring {
     }
 
     #[inline(always)]
-    pub fn submit(&mut self, entries: &[SQE]) {
-        // SAFETY: the pointers in entry have to live until the CQE is processed.
-        // This will be the case as long as RingFuture is called from an "async"
-        // method.
+    pub(crate) fn submit(&mut self, entries: &[SQE]) {
+        // SAFETY: Only runtime code submits entries. It keeps referenced
+        // buffers alive and uses UserData::encode for each single-shot SQE.
         let result = unsafe { self.inner.submission().push_multiple(entries) };
         if result.is_err() {
             self.submit_and_wait(0);
@@ -670,13 +667,9 @@ impl TaskState {
         })
     }
 
-    pub(crate) fn complete_peer_send(&mut self, user_data: u64) -> bool {
-        if user_data != SEND_WAKE_TOKEN {
-            return false;
-        }
+    pub(crate) fn complete_peer_send(&mut self) {
         // A send reaped here already used the fallback, irrespective of result.
         self.ring.wake_destination = None;
-        true
     }
 
     #[inline(always)]
@@ -839,16 +832,6 @@ impl TaskState {
         }
     }
 
-    #[inline(always)]
-    pub fn submit(&mut self, entries: &[SQE]) {
-        self.ring.submit(entries)
-    }
-
-    #[inline(always)]
-    pub fn submit_poll(&mut self, entries: &[SQE]) {
-        self.ring_poll.submit(entries)
-    }
-
     pub fn complete_task<'a>(cell: &'a TaskStateCell, task: &Task) -> TaskStateCellRef<'a> {
         task.lifecycle.finish();
         task.joining_tasks.wake_all();
@@ -980,7 +963,7 @@ mod tests {
         assert!(pin.upgrade().is_none());
         assert_eq!(
             target.get_next_cqe().unwrap().user_data().u64_(),
-            crate::remote_event::MSG_RING_TOKEN
+            UserData::IncomingMessage.encode().u64_()
         );
     }
 }

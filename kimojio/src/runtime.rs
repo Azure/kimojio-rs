@@ -7,7 +7,7 @@ use rustix::thread::sched_getcpu;
 use rustix_uring::Errno;
 
 use crate::{
-    Completion, CompletionState, OwnedFd, RuntimeHandle,
+    CompletionState, OwnedFd, RuntimeHandle, UserData,
     configuration::{BusyPoll, Configuration, ExitBehavior},
     task::{Task, TaskState},
     task_state_cell::TaskStateCellRef,
@@ -115,37 +115,33 @@ fn process_completions(
 
     let mut completions = 0;
     while let Some(cqe) = task_state.get_next_cqe(iopoll) {
-        match cqe.user_data().u64_() {
-            crate::remote_event::MSG_RING_TOKEN => {
+        // SAFETY: Only runtime code submits SQEs and peer notifications.
+        // Each ordinary SQE produces one CQE, consumed here exactly once.
+        let user_data = unsafe { UserData::decode(cqe.user_data()) };
+        let pool_handle = match user_data {
+            UserData::IncomingMessage => {
                 // A remote message does not retire a locally submitted SQE.
                 cqe.result().expect("remote event message failed");
                 continue;
             }
-            crate::remote_event::EVENTFD_TOKEN => {
+            UserData::EventFd => {
                 cqe.result().expect("remote event poll failed");
                 task_state.remote_events.as_ref().unwrap().drain_eventfd();
                 completions += 1;
                 continue;
             }
-            _ => {}
-        }
+            UserData::OutgoingMessage => {
+                task_state.complete_peer_send();
+                completions += 1;
+                continue;
+            }
+            UserData::TimeoutOrCancel => {
+                completions += 1;
+                continue;
+            }
+            UserData::Completion(completion) => completion,
+        };
         completions += 1;
-        if task_state.complete_peer_send(cqe.user_data().u64_()) {
-            continue;
-        }
-        // SAFETY: there was one Rc::into_raw when the SQE was successfully
-        // submitted and there will be one resulting CQE where we reconstitute
-        // the Rc. When a timeout is used, there is a compensating
-        // Rc::increment_strong_count() so the second CQE used for the timeout
-        // will hold a pointer to an Rc<> with a remaining ref count of 1,
-        // which is then still safe here.
-        let user_data_ptr = cqe.user_data().ptr();
-        // if user_data is None, then this is a timeout completion, we need to skip it
-        if user_data_ptr.is_null() {
-            // This is a timeout completion, we need to skip it
-            continue;
-        }
-        let pool_handle = unsafe { Rc::from_raw(user_data_ptr as *mut Completion) };
 
         let mut result: Result<u32, Errno> = cqe.result();
 

@@ -22,7 +22,7 @@ use rustix::event::{EventfdFlags, eventfd};
 use rustix_uring::{opcode, types};
 
 use crate::{
-    ChannelError, Errno, HandleTable, Index, OwnedFd, task::TaskState, task_ref::TaskWake,
+    ChannelError, Errno, HandleTable, Index, OwnedFd, UserData, task::TaskState, task_ref::TaskWake,
 };
 
 /// Creates a coalescing event on the current Kimojio runtime.
@@ -291,10 +291,6 @@ impl Wake {
     }
 }
 
-// Ordinary user_data is an aligned Completion pointer or zero for a timeout.
-pub(crate) const MSG_RING_TOKEN: u64 = 1;
-pub(crate) const EVENTFD_TOKEN: u64 = 3;
-
 struct WakeTarget {
     ring: Option<RingWake>,
     event_fd: OwnedFd,
@@ -360,8 +356,13 @@ fn eventfd_io(mut operation: impl FnMut() -> Result<usize, Errno>) -> Result<(),
 }
 
 fn send_msg_ring(fd: &OwnedFd) -> Result<(), Errno> {
-    let entry =
-        opcode::MsgRingData::new(types::Fd(fd.as_raw_fd()), 0, MSG_RING_TOKEN.into(), None).build();
+    let entry = opcode::MsgRingData::new(
+        types::Fd(fd.as_raw_fd()),
+        0,
+        UserData::IncomingMessage.encode(),
+        None,
+    )
+    .build();
     // SAFETY: This register operation requires -1, not a valid BorrowedFd.
     // The kernel copies one 64-byte SQE synchronously. It contains no pointers
     // and the target descriptor stays open until the call returns.
@@ -435,7 +436,7 @@ impl RemoteEvents {
                 libc::POLLIN as u32,
             )
             .build()
-            .user_data(EVENTFD_TOKEN);
+            .user_data(UserData::EventFd.encode());
             #[allow(clippy::useless_conversion)]
             ring.submit(&[entry.into()]);
             stats.increment_in_flight_io(1);

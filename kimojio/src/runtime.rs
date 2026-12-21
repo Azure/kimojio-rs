@@ -481,15 +481,14 @@ impl Runtime {
             // Re-entrancy: extract callback, release TaskState borrow, invoke,
             // re-borrow, restore callback, then advance and wake if needed.
             #[cfg(feature = "virtual-clock")]
-            if !task_state.any_ready()
-                && idle_advance_active
+            if idle_advance_active
                 && task_state
                     .clock
                     .as_ref()
                     .is_some_and(|c| c.has_idle_advance_fn())
-                // Let the next nonblocking I/O pass dispatch pending notifications first.
-                && !task_state.remote_events.as_ref().is_some_and(|events| events.has_pending())
+                && task_state.is_idle()
             {
+                let generation = task_state.clock_generation;
                 let (mut cb, now, next_deadline) = {
                     let clock = task_state.clock.as_mut().unwrap();
                     let cb = clock.take_idle_advance_fn().unwrap();
@@ -501,26 +500,38 @@ impl Runtime {
                 (task_state, advance_duration) =
                     task_state.with_borrow_released(|| cb(now, next_deadline));
 
-                // Restore the callback unless it replaced or cleared itself, or
-                // disabled the clock. Drop its captures outside the runtime borrow.
-                let retired = match task_state.clock.as_mut() {
-                    Some(clock) => clock.restore_idle_advance_fn(cb),
-                    None => Some(cb),
+                // A callback that replaced the clock belongs to the old one.
+                let retired = if task_state.clock_generation == generation
+                    && let Some(clock) = task_state.clock.as_mut()
+                {
+                    clock.restore_idle_advance_fn(cb)
+                } else {
+                    Some(cb)
                 };
                 let idle_callback_retired = retired.is_some();
                 if let Some(retired) = retired {
                     (task_state, ()) = task_state.with_borrow_released(|| drop(retired));
                 }
 
-                if let Some(dur) = advance_duration.filter(|d| !d.is_zero()) {
-                    if let Some(clock) = task_state.clock.as_mut() {
-                        let (_, wakers) = clock.advance(dur);
-                        (task_state, ()) = task_state.with_borrow_released(|| {
-                            for w in wakers {
-                                w.wake();
-                            }
-                        });
+                // Check again after dropping the callback. Its captures can
+                // replace the clock even when the callback itself did not.
+                if task_state.clock_generation == generation
+                    && let Some(dur) = advance_duration.filter(|d| !d.is_zero())
+                {
+                    // The callback or its captures may have published work.
+                    // Dispatch it before asking for a fresh advance duration.
+                    if !task_state.is_idle() {
+                        continue;
                     }
+                    let Some(clock) = task_state.clock.as_mut() else {
+                        continue;
+                    };
+                    let (_, wakers) = clock.advance(dur);
+                    (task_state, ()) = task_state.with_borrow_released(|| {
+                        for w in wakers {
+                            w.wake();
+                        }
+                    });
                     idle_advance_active = true;
                     continue;
                 }
@@ -545,7 +556,23 @@ impl Runtime {
 
         // Destructors can spawn tasks. Give them the same shutdown result
         // in the next batch without ever returning to the polling loop.
-        while !task_state.tasks.is_empty() {
+        loop {
+            // An idle callback can own a task result with pending I/O. Its
+            // destructor can install another callback or spawn another task.
+            #[cfg(feature = "virtual-clock")]
+            if let Some(callback) = task_state
+                .clock
+                .as_mut()
+                .and_then(|clock| clock.take_idle_advance_fn())
+            {
+                drop(task_state);
+                drop(callback);
+                task_state = TaskState::get();
+                continue;
+            }
+            if task_state.tasks.is_empty() {
+                break;
+            }
             let tasks = std::mem::take(&mut task_state.tasks);
             drop(task_state);
             for (_, other_task) in tasks.iter() {
@@ -563,13 +590,14 @@ impl Runtime {
             task_state = TaskState::get();
         }
 
-        // At this point no task in `task_state.tasks` has a future that can
-        // still be holding pending borrowed-buffer I/O, so it is safe to
-        // tear down the rest of TaskState (including the io_uring rings).
-        // We must still be careful to release our task_state borrow before
-        // dropping `old_state`, because arbitrary Drop code may re-enter
-        // TaskState::get().
+        // Release the borrow before dropping the old state. Destructors can
+        // re-enter TaskState::get().
         let old_state = std::mem::take(&mut *task_state);
+        // A retained sleep can outlive this run and drop during the next one.
+        #[cfg(feature = "virtual-clock")]
+        {
+            task_state.clock_generation = old_state.clock_generation;
+        }
         drop(task_state);
         drop(old_state);
     }
@@ -859,29 +887,56 @@ mod test {
 
     #[cfg(feature = "virtual-clock")]
     #[crate::test]
-    async fn retired_callback_can_install_a_new_clock_and_callback() {
-        // Create the timeout before enabling virtual time so a missed wake fails the test.
-        let timeout = operations::sleep(std::time::Duration::from_secs(2));
+    async fn replacing_the_clock_discards_the_old_callback_and_advance() {
         let ready = Rc::new(AsyncEvent::new());
-        let guard = scopeguard::guard(ready.clone(), |wake| {
-            operations::virtual_clock_enable(true);
-            operations::virtual_clock_set_idle_advance(move |_, _| {
-                wake.set();
-                None
-            });
-        });
+        let wake = ready.clone();
         operations::virtual_clock_enable(true);
         operations::virtual_clock_set_idle_advance(move |_, _| {
-            let _ = &guard;
             operations::virtual_clock_enable(false);
-            None
+            operations::virtual_clock_enable(true);
+            wake.set();
+            Some(std::time::Duration::from_secs(60))
         });
-
-        match futures::future::select(ready.wait(), timeout).await {
-            futures::future::Either::Left((result, _)) => result.unwrap(),
-            futures::future::Either::Right(_) => panic!("replacement callback did not run"),
-        }
+        ready.wait().await.unwrap();
+        assert!(!operations::virtual_clock_has_idle_advance());
+        assert_eq!(
+            operations::virtual_clock_now(),
+            operations::virtual_clock_epoch()
+        );
         operations::virtual_clock_enable(false);
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
+    async fn retired_callback_can_install_a_new_clock_and_callback() {
+        for advance in [None, Some(std::time::Duration::from_secs(60))] {
+            // Create the timeout before enabling virtual time so a missed wake fails the test.
+            let timeout = operations::sleep(std::time::Duration::from_secs(2));
+            let ready = Rc::new(AsyncEvent::new());
+            let guard = scopeguard::guard(ready.clone(), |wake| {
+                operations::virtual_clock_enable(true);
+                operations::virtual_clock_set_idle_advance(move |_, _| {
+                    wake.set();
+                    None
+                });
+            });
+            operations::virtual_clock_enable(true);
+            operations::virtual_clock_set_idle_advance(move |_, _| {
+                let _ = &guard;
+                operations::virtual_clock_enable(false);
+                advance
+            });
+
+            match futures::future::select(ready.wait(), timeout).await {
+                futures::future::Either::Left((result, _)) => result.unwrap(),
+                futures::future::Either::Right(_) => panic!("replacement callback did not run"),
+            }
+            assert_eq!(
+                operations::virtual_clock_now(),
+                operations::virtual_clock_epoch()
+            );
+            operations::virtual_clock_enable(false);
+        }
     }
 
     #[cfg(feature = "virtual-clock")]
@@ -909,6 +964,22 @@ mod test {
             ready.wait().await.unwrap();
             assert!(dropped.get());
         }
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
+    async fn remote_wake_during_idle_callback_precedes_advance() {
+        operations::virtual_clock_enable(true);
+        let start = operations::virtual_clock_now();
+        let (tx, mut rx) = operations::remote_event();
+        operations::virtual_clock_set_idle_advance(move |_, _| {
+            operations::virtual_clock_clear_idle_advance();
+            tx.notify().unwrap();
+            Some(std::time::Duration::from_secs(1))
+        });
+        rx.wait().await.unwrap();
+        assert_eq!(operations::virtual_clock_now(), start);
+        operations::virtual_clock_enable(false);
     }
 
     #[crate::test]

@@ -500,6 +500,9 @@ pub struct TaskState {
 
     #[cfg(feature = "virtual-clock")]
     pub(crate) clock: Option<crate::virtual_clock::VirtualClockState>,
+    // Two clocks can have the same epoch if created within one system clock tick.
+    #[cfg(feature = "virtual-clock")]
+    pub(crate) clock_generation: u64,
 }
 
 thread_local! {
@@ -536,6 +539,8 @@ impl TaskState {
             fault: None,
             #[cfg(feature = "virtual-clock")]
             clock: None,
+            #[cfg(feature = "virtual-clock")]
+            clock_generation: 0,
         }
     }
 
@@ -625,6 +630,15 @@ impl TaskState {
         !self.fill_ready_task_list_io.is_empty()
             | !self.ready_task_list_io.is_empty()
             | !self.ready_task_list_cpu.is_empty()
+    }
+
+    #[cfg(feature = "virtual-clock")]
+    pub(crate) fn is_idle(&self) -> bool {
+        !self.any_ready()
+            && !self
+                .remote_events
+                .as_ref()
+                .is_some_and(|events| events.has_pending())
     }
 
     /// Trigger a shutdown of the uringruntime instance actively running on

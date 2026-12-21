@@ -21,7 +21,8 @@ in microseconds instead of waiting for real wall-clock time.
 ┌─────────────────────────┐      ┌────────────────────────────┐
 │  VirtualClockState      │      │   VirtualSleepFuture        │
 │  ┌────────────┐         │      │  deadline: Instant          │
-│  │ BinaryHeap │◄────────┼──────│  timer_id: Option<TimerId>  │
+│  │ BinaryHeap │◄────────┼──────│  registration: generation  │
+│  │            │         │      │                + TimerId    │
 │  │  (timers)  │  reg/   │      │  completed: bool            │
 │  └────────────┘  cancel │      │  (accesses clock via        │
 │  current: Instant       │      │   TaskState::get())         │
@@ -31,6 +32,7 @@ in microseconds instead of waiting for real wall-clock time.
 ┌───────────────────────────────────────────────────────────┐
 │                     TaskState                              │
 │  clock: Option<VirtualClockState>   (feature-gated)       │
+│  clock_generation: u64              (feature-gated)       │
 └──────────────────────┬────────────────────────────────────┘
                        │
         ┌──────────────┼─────────────────────┐
@@ -86,7 +88,7 @@ Internal methods on `VirtualClockState`:
 | `set_idle_advance_fn(Option<Box<IdleAdvanceFn>>)` | Install or clear the idle advance callback |
 | `has_idle_advance_fn()` | Whether an idle advance callback is installed |
 | `take_idle_advance_fn()` | Extract callback for invocation (resets dirty flag) |
-| `restore_idle_advance_fn(Box<IdleAdvanceFn>)` | Restore callback after invocation (checks dirty flag) |
+| `restore_idle_advance_fn(Box<IdleAdvanceFn>)` | On the original clock, restore the callback unless it was cleared or replaced |
 
 ### Re-entrancy Safety
 
@@ -111,10 +113,14 @@ min-heap ordered by `(deadline, TimerId)`:
   `TimerId` first), providing fully deterministic behavior.
 - **Complexity**: O(log n) for register/cancel, O(k log n) for advance
   (where k = timers fired).
-- **Waker caching**: `VirtualSleepFuture` caches the waker from the task
-  context and only re-registers the timer when the waker changes. This
-  preserves the original `TimerId` across spurious wakeups, maintaining
-  deterministic ordering for equal-deadline timers.
+- **Waker caching**: A pending `VirtualSleepFuture` re-registers its timer
+  when the waker or clock generation changes. Otherwise, a spurious wake
+  leaves the timer in its original position among equal deadlines.
+- **Clock replacement**: Each new clock starts assigning timer IDs at one.
+  A sleep stores the clock generation with its timer ID and cancels the timer
+  only if the generation still matches. The generation counter survives
+  runtime shutdown so dropping an old sleep cannot cancel a timer in a
+  later run on the same thread.
 
 ### TaskState Integration
 
@@ -127,16 +133,19 @@ thread-local runtime state struct. This is accessed by:
 3. **`virtual_clock_*()` operations** — Read/modify the clock via `TaskState::get()`.
 4. **`VirtualSleepFuture::poll()`** — Accesses the clock via `TaskState::get()`
    to read current time and register/cancel timers.
-5. **Runtime loop** — After all ready tasks are polled, if no tasks remain
-   ready and an idle advance callback is installed, the runtime extracts
-   the callback (via `Option::take()`), releases the `TaskStateCellRef`
-   borrow (via `into_inner()`), invokes the callback with `(now, next_deadline)`,
-   re-borrows, conditionally restores the callback (checking a dirty flag for
-   self-replacement), and if the callback returned a non-zero duration, advances
-   the clock and wakes expired timers.
-
-The `Option` ensures zero overhead when no virtual clock is installed
-(the common case in production).
+5. **Runtime loop** — When no tasks are ready, the runtime takes the idle
+   callback and calls it with `(now, next_deadline)` outside the `TaskState`
+   borrow. It restores the callback only if the clock generation still matches
+   and the dirty flag shows that the callback was neither cleared nor replaced.
+   Otherwise, it drops the callback outside the borrow. Its captures can
+   replace the clock or wake a task. Before advancing time, the runtime
+   checks the generation again and confirms that no local tasks are ready
+   and no remote notifications are pending. If work arrived, the runtime
+   discards the proposed duration and handles that work first.
+6. **Shutdown** — The runtime drops idle callbacks outside the `TaskState`
+   borrow while the original I/O rings are still available. A callback may
+   hold the last handle to a task whose result owns pending I/O. If dropping
+   it installs another callback, the runtime drops that callback too.
 
 ## Design Decisions
 
@@ -302,14 +311,11 @@ time: `virtual_clock_now().duration_since(virtual_clock_epoch())`.
 Installs a `FnMut(Instant, Option<Instant>) -> Option<Duration>` callback
 that the runtime invokes when idle. The callback receives the current virtual
 time and the next pending timer deadline (if any), and returns how far to
-advance. If it returns `None` or `Some(Duration::ZERO)`, no advancement
-occurs and the runtime blocks in io_uring. Internally the
-`VirtualClockState` stores the callback as `Option<Box<IdleAdvanceFn>>`.
-When the runtime's inner poll loop drains all ready tasks, it extracts the
-callback (via `Option::take()` to release the borrow), invokes it outside
-the `TaskState` borrow, restores the callback (unless it was replaced during
-invocation via the dirty flag mechanism), then advances the clock and wakes
-expired timers if the callback returned a non-zero duration.
+advance. A positive duration applies only to the clock that invoked the
+callback. If the callback or its destructor replaces the clock, the runtime
+discards that duration. `None` and `Some(Duration::ZERO)` leave time unchanged.
+The runtime can then block in io_uring rather than call the same callback
+again. If a replacement callback was installed, it gets a chance to run first.
 
 ### `virtual_clock_clear_idle_advance()`
 

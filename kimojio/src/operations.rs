@@ -1450,8 +1450,7 @@ impl<'a> SleepFuture<'a> {
         //    is no code path that switches between Real and Virtual after init.
         // 2. The Real variant contains a !Unpin UnitFuture and must remain
         //    pinned; we project through Pin::new_unchecked.
-        // 3. VirtualSleepFuture is Unpin (all fields are Unpin: Instant,
-        //    Option<TimerId>, Option<Waker>, bool), so mutable
+        // 3. VirtualSleepFuture is Unpin (asserted below), so mutable
         //    access through Pin is safe.
         unsafe {
             match &mut self.get_unchecked_mut().inner {
@@ -2147,6 +2146,10 @@ pub fn virtual_clock_enable(enabled: bool) {
         // No-op if already enabled — prevents dropping in-flight
         // VirtualSleepFuture timers registered with the current clock.
         if task_state.clock.is_none() {
+            task_state.clock_generation = task_state
+                .clock_generation
+                .checked_add(1)
+                .expect("virtual clock generation exhausted");
             task_state.clock = Some(crate::virtual_clock::VirtualClockState::new(
                 std::time::Instant::now(),
             ));

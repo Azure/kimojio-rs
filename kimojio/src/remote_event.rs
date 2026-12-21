@@ -646,6 +646,24 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(feature = "virtual-clock")]
+    #[crate::test]
+    async fn detached_result_drops_before_runtime_sleeps() {
+        operations::virtual_clock_enable(true);
+        operations::virtual_clock_set_idle_advance(|now, next| {
+            next.map(|deadline| deadline.saturating_duration_since(now))
+        });
+        let start = operations::virtual_clock_now();
+        let (tx, mut rx) = remote_event();
+        drop(operations::spawn_task(async move { tx }));
+        assert_eq!(
+            operations::timeout_at(start + Duration::from_secs(1), rx.wait()).await,
+            Ok(Err(ChannelError::Closed))
+        );
+        assert_eq!(operations::virtual_clock_now(), start);
+        operations::virtual_clock_enable(false);
+    }
+
     #[test]
     fn runtime_shutdown_disconnects_handles_that_outlive_it() {
         let (tx, mut rx) = crate::run(0, async { remote_event() }).unwrap().unwrap();

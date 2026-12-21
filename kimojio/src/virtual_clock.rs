@@ -248,7 +248,8 @@ impl VirtualClockState {
 /// dropped before completion (timer cancellation on drop).
 pub(crate) struct VirtualSleepFuture {
     deadline: Instant,
-    timer_id: Option<TimerId>,
+    // Timer IDs start over at 1 each time the runtime enables a new clock.
+    registration: Option<(u64, TimerId)>,
     cached_waker: Option<Waker>,
     completed: bool,
     /// Ensures at least one yield before completing, matching real-time
@@ -261,7 +262,7 @@ impl VirtualSleepFuture {
     pub(crate) fn new(deadline: Instant) -> Self {
         Self {
             deadline,
-            timer_id: None,
+            registration: None,
             cached_waker: None,
             completed: false,
             yielded_once: false,
@@ -269,10 +270,13 @@ impl VirtualSleepFuture {
     }
 
     pub(crate) fn cancel(&mut self) {
-        if let Some(id) = self.timer_id.take()
-            && let Some(clock) = crate::task::TaskState::get().clock.as_mut()
-        {
-            clock.cancel_timer(id);
+        if let Some((generation, id)) = self.registration.take() {
+            let mut state = crate::task::TaskState::get();
+            if state.clock_generation == generation
+                && let Some(clock) = state.clock.as_mut()
+            {
+                clock.cancel_timer(id);
+            }
         }
         self.completed = true;
     }
@@ -293,11 +297,11 @@ impl std::future::Future for VirtualSleepFuture {
             panic!("polled after completion");
         }
 
-        let now = crate::task::TaskState::get()
-            .clock
-            .as_ref()
-            .expect("virtual clock not active")
-            .now();
+        let (now, generation) = {
+            let state = crate::task::TaskState::get();
+            let clock = state.clock.as_ref().expect("virtual clock not active");
+            (clock.now(), state.clock_generation)
+        };
 
         if now >= self.deadline {
             // Yield once before completing to maintain cooperative
@@ -310,36 +314,37 @@ impl std::future::Future for VirtualSleepFuture {
                 return std::task::Poll::Pending;
             }
             self.completed = true;
-            // Just clear the timer_id — if advance() fired this timer,
-            // it's already removed from the heap. Drop handles cleanup
-            // for non-completed futures.
-            self.timer_id.take();
+            // Advancing the clock already removed this timer from the heap.
+            self.registration.take();
             return std::task::Poll::Ready(Ok(()));
         }
 
-        // Only cancel and re-register if we have no active timer or the
-        // waker has changed. Preserves the original TimerId on spurious
-        // wakeups, which maintains deterministic ordering for equal
-        // deadlines.
-        let needs_register = match (&self.timer_id, &self.cached_waker) {
-            (Some(_), Some(w)) => !w.will_wake(cx.waker()),
+        // Keep the timer's place among equal deadlines on spurious wakes.
+        // A new clock needs a new registration even if the waker is unchanged.
+        let needs_register = match (self.registration, &self.cached_waker) {
+            (Some((registered, _)), Some(w)) => {
+                registered != generation || !w.will_wake(cx.waker())
+            }
             _ => true,
         };
 
         if needs_register {
-            let old_id = self.timer_id.take();
             let new_waker = cx.waker().clone();
+            let timer_waker = new_waker.clone();
             let deadline = self.deadline;
 
             let mut task_state = crate::task::TaskState::get();
+            let generation = task_state.clock_generation;
             let clock = task_state.clock.as_mut().expect("virtual clock not active");
-            if let Some(id) = old_id {
+            if let Some((registered, id)) = self.registration.take()
+                && registered == generation
+            {
                 clock.cancel_timer(id);
             }
-            let id = clock.register_timer(deadline, new_waker.clone());
+            let id = clock.register_timer(deadline, timer_waker);
             drop(task_state);
 
-            self.timer_id = Some(id);
+            self.registration = Some((generation, id));
             self.cached_waker = Some(new_waker);
         }
 
@@ -349,11 +354,7 @@ impl std::future::Future for VirtualSleepFuture {
 
 impl Drop for VirtualSleepFuture {
     fn drop(&mut self) {
-        if let Some(id) = self.timer_id.take()
-            && let Some(clock) = crate::task::TaskState::get().clock.as_mut()
-        {
-            clock.cancel_timer(id);
-        }
+        self.cancel();
     }
 }
 

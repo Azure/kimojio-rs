@@ -13,6 +13,7 @@ use std::{
             AtomicU8, AtomicU64, AtomicUsize,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
+        mpsc,
     },
     task::{Poll, Waker},
 };
@@ -20,7 +21,9 @@ use std::{
 use rustix::event::{EventfdFlags, eventfd};
 use rustix_uring::{opcode, types};
 
-use crate::{ChannelError, Errno, HandleTable, Index, OwnedFd, task::TaskState};
+use crate::{
+    ChannelError, Errno, HandleTable, Index, OwnedFd, UserData, task::TaskState, task_ref::TaskWake,
+};
 
 /// Creates a coalescing event on the current Kimojio runtime.
 ///
@@ -52,7 +55,7 @@ pub fn remote_event() -> (RemoteEventSender, RemoteEventReceiver) {
     let state = &mut *state;
     let events = state
         .remote_events
-        .get_or_insert_with(|| Rc::new(RemoteEvents::new(WakeTarget::new(&state.ring))));
+        .get_or_insert_with(|| RemoteEvents::for_ring(&state.ring));
     let mut registry = events.registry.borrow_mut();
     let index = registry.slots.insert_fn(|index| Registration {
         shared: Arc::new(SharedEvent {
@@ -95,7 +98,7 @@ impl SharedEvent {
             return Err(ChannelError::Closed);
         }
         if previous & NOTIFIED == 0 {
-            self.wake.signal(self.lane);
+            self.wake.signal(1 << self.lane);
         }
         Ok(())
     }
@@ -260,18 +263,26 @@ impl Drop for RemoteEventReceiver {
 // A single atomic orders publication against the decision to block. Either
 // the runtime sees a ready bit before entering the kernel, or the first
 // sender sees SLEEPING alone and wakes the runtime.
-const LANES: usize = 63;
+const LANES: usize = 62;
+const TASK_WAKE_BIT: u64 = 1 << LANES;
 const BUSY: u64 = 0;
-const SLEEPING: u64 = 1 << LANES;
+const SLEEPING: u64 = 1 << 63;
 
-struct Wake {
+pub(crate) struct Wake {
     state: AtomicU64,
     target: Weak<WakeTarget>,
+    tasks: mpsc::Sender<Arc<TaskWake>>,
 }
 
 impl Wake {
-    fn signal(&self, lane: u8) {
-        if self.state.fetch_or(1 << lane, AcqRel) == SLEEPING {
+    pub(crate) fn enqueue(&self, task: Arc<TaskWake>) {
+        if self.tasks.send(task).is_ok() {
+            self.signal(TASK_WAKE_BIT);
+        }
+    }
+
+    fn signal(&self, bits: u64) {
+        if self.state.fetch_or(bits, AcqRel) == SLEEPING {
             // Pin the descriptor only while signaling, not for the sender's lifetime.
             if let Some(target) = self.target.upgrade() {
                 target.signal();
@@ -279,10 +290,6 @@ impl Wake {
         }
     }
 }
-
-// Ordinary user_data is an aligned Completion pointer or zero for a timeout.
-pub(crate) const MSG_RING_TOKEN: u64 = 1;
-pub(crate) const EVENTFD_TOKEN: u64 = 3;
 
 struct WakeTarget {
     ring: Option<RingWake>,
@@ -349,8 +356,13 @@ fn eventfd_io(mut operation: impl FnMut() -> Result<usize, Errno>) -> Result<(),
 }
 
 fn send_msg_ring(fd: &OwnedFd) -> Result<(), Errno> {
-    let entry =
-        opcode::MsgRingData::new(types::Fd(fd.as_raw_fd()), 0, MSG_RING_TOKEN.into(), None).build();
+    let entry = opcode::MsgRingData::new(
+        types::Fd(fd.as_raw_fd()),
+        0,
+        UserData::IncomingMessage.encode(),
+        None,
+    )
+    .build();
     // SAFETY: This register operation requires -1, not a valid BorrowedFd.
     // The kernel copies one 64-byte SQE synchronously. It contains no pointers
     // and the target descriptor stays open until the call returns.
@@ -370,19 +382,27 @@ fn send_msg_ring(fd: &OwnedFd) -> Result<(), Errno> {
 }
 
 pub(crate) struct RemoteEvents {
-    wake: Arc<Wake>,
+    pub(crate) wake: Arc<Wake>,
     target: Arc<WakeTarget>,
     registry: RefCell<Registry>,
     armed: Cell<bool>,
+    tasks: mpsc::Receiver<Arc<TaskWake>>,
+    batch: Cell<Vec<Arc<TaskWake>>>,
 }
 
 impl RemoteEvents {
+    pub(crate) fn for_ring(ring: &crate::task::Ring) -> Rc<Self> {
+        Rc::new(Self::new(WakeTarget::new(ring)))
+    }
+
     fn new(target: WakeTarget) -> Self {
         let target = Arc::new(target);
+        let (sender, tasks) = mpsc::channel();
         Self {
             wake: Arc::new(Wake {
                 state: AtomicU64::new(BUSY),
                 target: Arc::downgrade(&target),
+                tasks: sender,
             }),
             target,
             registry: RefCell::new(Registry {
@@ -391,6 +411,8 @@ impl RemoteEvents {
                 ..Registry::default()
             }),
             armed: Cell::new(false),
+            tasks,
+            batch: Cell::default(),
         }
     }
 
@@ -414,7 +436,7 @@ impl RemoteEvents {
                 libc::POLLIN as u32,
             )
             .build()
-            .user_data(EVENTFD_TOKEN);
+            .user_data(UserData::EventFd.encode());
             #[allow(clippy::useless_conversion)]
             ring.submit(&[entry.into()]);
             stats.increment_in_flight_io(1);
@@ -443,6 +465,20 @@ impl RemoteEvents {
     }
 
     pub(crate) fn dispatch(&self, dirty: NonZeroU64) {
+        if dirty.get() & TASK_WAKE_BIT != 0 {
+            // Keep each task marked queued until the batch is complete, so a
+            // producer waking it continuously cannot starve local work.
+            let mut batch = self.batch.take();
+            batch.extend(self.tasks.try_iter());
+            let mut state = TaskState::get();
+            for task in batch.drain(..) {
+                task.dispatch(&mut state);
+            }
+            self.batch.set(batch);
+            if dirty.get() == TASK_WAKE_BIT {
+                return;
+            }
+        }
         let mut registry = self.registry.borrow_mut();
         let mut ready = std::mem::take(&mut registry.ready);
         // Removing a block can move a later block into its position.

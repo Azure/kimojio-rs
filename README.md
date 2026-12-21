@@ -16,7 +16,8 @@ Key characteristics:
 - Consistent task scheduling overhead.
 - Asynchronous disk I/O via io_uring.
 - Explicit control over concurrency and load balancing.
-- No locks, atomics, or other thread synchronization
+- Each runtime polls and drops tasks on its own thread. Other threads can
+  wake those tasks through a synchronized notification queue.
 
 ## Getting Started
 

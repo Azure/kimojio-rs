@@ -1,0 +1,8 @@
+[alias]
+# Use 64-byte function alignment for performance investigations.
+# Confirm production performance with plain `cargo bench`.
+bench-aligned = [
+    "--config",
+    'build.rustflags=["-Cllvm-args=--align-all-functions=6"]',
+    "bench",
+]

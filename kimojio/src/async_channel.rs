@@ -2,11 +2,9 @@
 // Licensed under the MIT License.
 use std::{cell::Cell, collections::VecDeque, rc::Rc, time::Instant};
 
-use uuid::Uuid;
-
 use crate::{
-    AsyncEvent, ChannelError, Index, MutInPlaceCell,
-    async_event::{WaitData, WaitFuture, WaitList, WaitSource},
+    AsyncEvent, ChannelError, MutInPlaceCell,
+    async_event::{WaitFuture, WaitList, WaitSource},
 };
 
 /// Creates a new unbounded channel. The channel can be used to send messages
@@ -335,18 +333,8 @@ impl<T> WaitSource for ChannelSendSource<'_, T> {
             .use_mut(|item| item.closed || item.value.is_none())
     }
 
-    fn wake_all(&self) {
-        self.channel.waiters.wake_all();
-    }
-
-    fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32) {
-        self.channel
-            .waiters
-            .register(wait_data, task_id, activity_id, tag);
-    }
-
-    fn unregister(&self, wait_data: &Rc<WaitData>) {
-        self.channel.waiters.unregister(wait_data);
+    fn waiters(&self) -> &WaitList {
+        &self.channel.waiters
     }
 }
 
@@ -361,18 +349,8 @@ impl<T> WaitSource for ChannelRecvSource<'_, T> {
             .use_mut(|item| item.closed || item.value.is_some())
     }
 
-    fn wake_all(&self) {
-        self.channel.waiters.wake_all();
-    }
-
-    fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32) {
-        self.channel
-            .waiters
-            .register(wait_data, task_id, activity_id, tag);
-    }
-
-    fn unregister(&self, wait_data: &Rc<WaitData>) {
-        self.channel.waiters.unregister(wait_data);
+    fn waiters(&self) -> &WaitList {
+        &self.channel.waiters
     }
 }
 

@@ -4,8 +4,15 @@
 //! suspend and be woken up by I/O. There can be many pending futures per task.
 //!
 use std::{
-    cell::Cell, collections::VecDeque, mem::swap, os::fd::AsRawFd, panic::AssertUnwindSafe,
-    pin::Pin, rc::Rc, sync::Arc, thread::ThreadId,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    mem::swap,
+    os::fd::AsRawFd,
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    rc::Rc,
+    sync::Arc,
+    thread::ThreadId,
 };
 
 #[cfg(feature = "io_uring_cmd")]
@@ -20,10 +27,10 @@ use lifecycle::TaskLifecycle;
 type IoUring = rustix_uring::IoUring<SQE, CQE>;
 
 use crate::{
-    Completion, EAGAIN, EBUSY, EINTR, HandleTable, Index,
+    Completion, EAGAIN, EBUSY, EINTR, HandleTable, Index, UserData,
     async_event::{WaitData, WaitList},
     mut_in_place_cell::MutInPlaceCell,
-    task_ref::wake_task,
+    task_ref::LocalWake,
     task_state_cell::{TaskStateCell, TaskStateCellRef},
     tracing::{EventEnvelope, Events},
     uring_stats::URingStats,
@@ -156,6 +163,7 @@ pub struct Task {
 
     // The identifier of this task.
     pub task_index: Index,
+    pub(crate) wake: RefCell<Option<LocalWake>>,
 
     // If a task is high priority and wakes up another task, that task will
     // inherit the high priority and will be scheduled immediately, without
@@ -181,6 +189,13 @@ pub(crate) struct IoScopeCompletions {
 }
 
 impl Task {
+    pub(crate) fn will_wake(&self, waker: &std::task::Waker) -> bool {
+        self.wake
+            .borrow()
+            .as_ref()
+            .is_some_and(|wake| wake.waker.will_wake(waker))
+    }
+
     pub(crate) fn replace_io_scope_completions(
         &self,
         mut new_completions: Option<IoScopeCompletions>,
@@ -200,26 +215,25 @@ impl Task {
     }
 
     pub(crate) fn cancel_io_scope_completions(&self, mut task_state: TaskStateCellRef<'_>) {
-        self.io_scope_completions.use_mut(|io_scope_completions| {
-            let io_scope_completions = io_scope_completions
-                .as_mut()
-                .expect("must be called from an io_scope callback");
-            for completion in io_scope_completions.completions.drain(..) {
-                completion.cancel(&mut task_state);
-                task_state.return_completion(completion);
-            }
-            // flush the added SQE
-            task_state = crate::runtime::submit_and_complete_io_all(task_state, true);
+        // Completion and wake callbacks can register more work or cancel this scope again.
+        let batch = self.io_scope_completions.use_mut(|scope| {
+            std::mem::take(
+                scope
+                    .as_mut()
+                    .expect("must be called from an io_scope callback"),
+            )
+        });
+        for completion in batch.completions {
+            completion.cancel(&mut task_state);
+            task_state.return_completion(completion);
+        }
+        // flush the added SQE
+        task_state = crate::runtime::submit_and_complete_io_all(task_state, true);
 
-            for wait in io_scope_completions.waits.drain(..) {
-                wait.canceled.set(true);
-                wait.waker.use_mut(|waker| {
-                    if let Some(waker) = waker {
-                        wake_task(&mut task_state, waker)
-                    }
-                });
-            }
-        })
+        for wait in batch.waits {
+            wait.canceled.set(true);
+            task_state = wait.wake(task_state);
+        }
     }
 
     pub(crate) fn register_wait(&self, wait: &Rc<WaitData>) {
@@ -232,7 +246,7 @@ impl Task {
 
     fn new<F>(
         future: F,
-        task_index: Index,
+        wake: LocalWake,
         task_state: *const TaskState,
         activity_id: uuid::Uuid,
         tenant_id: uuid::Uuid,
@@ -245,7 +259,8 @@ impl Task {
             tenant_id: Cell::new(tenant_id),
             lifecycle: TaskLifecycle::new(future),
             joining_tasks: WaitList::new(),
-            task_index,
+            task_index: wake.index(),
+            wake: RefCell::new(Some(wake)),
             high_priority: Cell::new(false),
             // start at 1 as zero is reserved for RingEnter start/end
             tag: Cell::new(1),
@@ -284,8 +299,6 @@ pub struct Ring {
     saved_cqe: Option<CQE>,
 }
 
-const SEND_WAKE_TOKEN: u64 = 5;
-
 thread_local! {
     static WAKE_ISSUER: Cell<bool> = const { Cell::new(false) };
 }
@@ -320,14 +333,7 @@ impl Ring {
         if !WAKE_ISSUER.get() {
             return false;
         }
-        TASK_STATE
-            .try_with(|cell| {
-                let Some(mut state) = cell.try_borrow_mut() else {
-                    return false;
-                };
-                let state = &mut *state;
-                state.ring.send_peer_wake(destination, &state.stats)
-            })
+        TaskState::try_with_mut(|state| state.ring.send_peer_wake(destination, &state.stats))
             .unwrap_or(false)
     }
 
@@ -342,11 +348,11 @@ impl Ring {
         let sqe = rustix_uring::opcode::MsgRingData::new(
             rustix_uring::types::Fd(destination.as_raw_fd()),
             0,
-            crate::remote_event::MSG_RING_TOKEN.into(),
+            UserData::IncomingMessage.encode(),
             None,
         )
         .build()
-        .user_data(SEND_WAKE_TOKEN);
+        .user_data(UserData::OutgoingMessage.encode());
         // SAFETY: no pointers; the ring pins the target until the source CQE.
         #[allow(clippy::useless_conversion)]
         if unsafe { self.inner.submission().push(&sqe.into()) }.is_err() {
@@ -358,7 +364,7 @@ impl Ring {
             return false;
         }
         match self.inner.completion().next() {
-            Some(cqe) if cqe.user_data().u64_() == SEND_WAKE_TOKEN => {
+            Some(cqe) if UserData::is_outgoing_message(cqe.user_data()) => {
                 self.wake_destination = None;
                 stats.decrement_in_flight_io(1);
                 cqe.result().is_ok()
@@ -422,10 +428,9 @@ impl Ring {
     }
 
     #[inline(always)]
-    pub fn submit(&mut self, entries: &[SQE]) {
-        // SAFETY: the pointers in entry have to live until the CQE is processed.
-        // This will be the case as long as RingFuture is called from an "async"
-        // method.
+    pub(crate) fn submit(&mut self, entries: &[SQE]) {
+        // SAFETY: Only runtime code submits entries. It keeps referenced
+        // buffers alive and uses UserData::encode for each single-shot SQE.
         let result = unsafe { self.inner.submission().push_multiple(entries) };
         if result.is_err() {
             self.submit_and_wait(0);
@@ -559,6 +564,7 @@ pub struct TaskState {
 
     // All tasks
     pub tasks: HandleTable<Rc<Task>>,
+    spare_wakes: Vec<LocalWake>,
 
     pub completed_tasks: VecDeque<Rc<Task>>,
 
@@ -610,6 +616,7 @@ impl TaskState {
             remote_events: None,
             completion_pool: VecDeque::new(),
             tasks: HandleTable::new(),
+            spare_wakes: Vec::new(),
             completed_tasks: VecDeque::new(),
             probe,
             keep_running: true,
@@ -638,6 +645,13 @@ impl TaskState {
         task_state.borrow_mut()
     }
 
+    pub(crate) fn try_with_mut<T>(f: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        TASK_STATE
+            .try_with(|cell| cell.try_borrow_mut().map(|mut state| f(&mut state)))
+            .ok()
+            .flatten()
+    }
+
     #[inline(always)]
     pub fn get_task_count(&self) -> usize {
         self.task_count
@@ -653,13 +667,9 @@ impl TaskState {
         })
     }
 
-    pub(crate) fn complete_peer_send(&mut self, user_data: u64) -> bool {
-        if user_data != SEND_WAKE_TOKEN {
-            return false;
-        }
+    pub(crate) fn complete_peer_send(&mut self) {
         // A send reaped here already used the fallback, irrespective of result.
         self.ring.wake_destination = None;
-        true
     }
 
     #[inline(always)]
@@ -760,7 +770,17 @@ impl TaskState {
     {
         let task_state_ptr = self as *const TaskState;
         let task_index = self.tasks.insert_fn(|task_index| {
-            Task::new(future, task_index, task_state_ptr, activity_id, tenant_id)
+            // HandleTable reuses the most recently freed slot first.
+            let wake = self
+                .spare_wakes
+                .pop_if(|wake| wake.index() == task_index)
+                .unwrap_or_else(|| {
+                    let events = self.remote_events.get_or_insert_with(|| {
+                        crate::remote_event::RemoteEvents::for_ring(&self.ring)
+                    });
+                    LocalWake::new(task_index, self.thread_id, &events.wake)
+                });
+            Task::new(future, wake, task_state_ptr, activity_id, tenant_id)
         });
         let task = self.tasks.get(task_index).unwrap().clone(); // just added
         self.task_count += 1;
@@ -812,16 +832,6 @@ impl TaskState {
         }
     }
 
-    #[inline(always)]
-    pub fn submit(&mut self, entries: &[SQE]) {
-        self.ring.submit(entries)
-    }
-
-    #[inline(always)]
-    pub fn submit_poll(&mut self, entries: &[SQE]) {
-        self.ring_poll.submit(entries)
-    }
-
     pub fn complete_task<'a>(cell: &'a TaskStateCell, task: &Task) -> TaskStateCellRef<'a> {
         task.lifecycle.finish();
         task.joining_tasks.wake_all();
@@ -829,8 +839,11 @@ impl TaskState {
         // borrow after updating task state and especially invoking wakers,
         // as this may recursively need to borrow TaskStateCellRef.
         let mut this = cell.borrow_mut();
-        if let Some(task) = this.tasks.remove(task.task_index) {
-            this.completed_tasks.push_back(task);
+        if let Some(task) = this.tasks.remove(task.task_index)
+            && let Some(wake) = task.wake.take()
+            && wake.can_reuse()
+        {
+            this.spare_wakes.push(wake);
         }
         this.task_count -= 1;
         this
@@ -950,7 +963,7 @@ mod tests {
         assert!(pin.upgrade().is_none());
         assert_eq!(
             target.get_next_cqe().unwrap().user_data().u64_(),
-            crate::remote_event::MSG_RING_TOKEN
+            UserData::IncomingMessage.encode().u64_()
         );
     }
 }

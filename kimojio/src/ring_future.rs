@@ -14,7 +14,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rustix::fd::FromRawFd;
-use rustix::io_uring::io_uring_user_data;
 use rustix_uring::opcode;
 use rustix_uring::squeue::Flags;
 use rustix_uring::types::Timespec;
@@ -23,7 +22,7 @@ use crate::io_type::IOType;
 use crate::operations::IsIoPoll;
 use crate::runtime::submit_and_complete_io;
 use crate::tracing::Events;
-use crate::{CompletionResources, CompletionState, Errno, MutInPlaceCell};
+use crate::{CompletionResources, CompletionState, Errno, MutInPlaceCell, UserData};
 pub use rustix::fd::OwnedFd;
 
 use crate::Completion;
@@ -175,7 +174,10 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
             CompletionState::Submitted { waker, .. } => !waker.will_wake(cx.waker()),
             _ => false,
         });
-        let mut replacement = needs_waker.then(|| cx.waker().clone());
+        let mut replacement = needs_waker.then(|| {
+            let task = TaskState::get().get_current_task();
+            crate::task_ref::Waiter::new(&task, cx.waker())
+        });
         let mut task_state = TaskState::get();
         let task_state_ref = &mut *task_state;
         let task = &task_state_ref.current_task;
@@ -201,16 +203,12 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                     (Flags::empty(), 1)
                 };
 
-                // this clone will be undone when the CQE is processed and Rc::from_raw is called
-                let pool_handle_raw_ptr = Rc::into_raw(completion.clone()) as *mut std::ffi::c_void;
-                let user_data = io_uring_user_data::from_ptr(pool_handle_raw_ptr);
-
                 let entries = [
                     #[allow(clippy::useless_conversion)]
                     entry
                         .take()
                         .unwrap()
-                        .user_data(user_data)
+                        .user_data(UserData::Completion(completion.clone()).encode())
                         .flags(flags)
                         .into(),
                     // We provide a pointer to the timespec in the Completion,
@@ -218,6 +216,7 @@ impl<'a, T: Unpin, C: MakeResult<T>> Future for RingFuture<'a, T, C> {
                     #[allow(clippy::useless_conversion)]
                     opcode::LinkTimeout::new(&completion.timespec)
                         .build()
+                        .user_data(UserData::TimeoutOrCancel.encode())
                         // This conversion is for Entry128 when nvme_passthrue is enabled.
                         .into(),
                 ];

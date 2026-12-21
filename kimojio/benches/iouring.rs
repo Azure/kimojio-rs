@@ -124,6 +124,26 @@ pub fn benchmark(c: &mut Criterion) {
         });
     });
 
+    c.bench_function("spawn burst", |b| {
+        b.iter_custom(|iters| {
+            kimojio::run(0, async move {
+                let mut handles = Vec::with_capacity(32);
+                let start = Instant::now();
+                for _ in 0..iters {
+                    for _ in 0..32 {
+                        handles.push(operations::spawn_task(async {}));
+                    }
+                    for task in handles.drain(..) {
+                        task.await.unwrap();
+                    }
+                }
+                start.elapsed()
+            })
+            .unwrap()
+            .unwrap()
+        });
+    });
+
     c.bench_function("socket oneway", |b| {
         b.iter_custom(|iters| {
             let duration = Rc::new(Cell::new(Duration::new(1, 1)));

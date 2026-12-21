@@ -22,7 +22,7 @@
 
 use crate::task::{Task, TaskState};
 use crate::tracing::Events;
-use crate::{CanceledError, MutInPlaceCell, TimeoutError, operations};
+use crate::{CanceledError, Index, MutInPlaceCell, TimeoutError, operations};
 use futures::future::FusedFuture;
 use intrusive_collections::{LinkedList, LinkedListLink, intrusive_adapter};
 use rustix_uring::Errno;
@@ -243,7 +243,7 @@ pub struct WaitData {
     pub activity_id: Uuid,
     // when it is enqueued, there is a Waker
     pub waker: MutInPlaceCell<Option<Waker>>,
-    pub task_id: u16,
+    pub task_id: Index,
     pub canceled: Cell<bool>,
     pub tag: u32,
     pub link: LinkedListLink,
@@ -262,7 +262,7 @@ impl WaitData {
 pub trait WaitSource: Unpin {
     fn is_complete(&self) -> bool;
     fn wake_all(&self);
-    fn register(&self, wait_data: &Rc<WaitData>, task_id: u16, activity_id: Uuid, tag: u32);
+    fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32);
     fn unregister(&self, wait_data: &Rc<WaitData>);
 }
 
@@ -280,7 +280,7 @@ impl WaitSource for AsyncEventSource<'_> {
         self.event.waiting_tasks.wake_all()
     }
 
-    fn register(&self, wait_data: &Rc<WaitData>, task_id: u16, activity_id: Uuid, tag: u32) {
+    fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32) {
         self.event
             .waiting_tasks
             .register(wait_data, task_id, activity_id, tag)
@@ -342,7 +342,7 @@ impl WaitList {
         while self.wake_one() {}
     }
 
-    pub fn register(&self, wait_data: &Rc<WaitData>, task_id: u16, activity_id: Uuid, tag: u32) {
+    pub fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32) {
         if !wait_data.link.is_linked() {
             self.wait_data.use_mut(|waiting_tasks| {
                 waiting_tasks.push_back(wait_data.clone());
@@ -394,7 +394,7 @@ impl WaitSource for TaskSource {
         self.task.joining_tasks.wake_all()
     }
 
-    fn register(&self, wait_data: &Rc<WaitData>, task_id: u16, activity_id: Uuid, tag: u32) {
+    fn register(&self, wait_data: &Rc<WaitData>, task_id: Index, activity_id: Uuid, tag: u32) {
         self.task
             .joining_tasks
             .register(wait_data, task_id, activity_id, tag);

@@ -92,8 +92,8 @@ fn process_completions(
 
     if want || submissions > 0 || completions_hint > 0 {
         // Only trace ring events if they will wait for I/O
-        task_state.write_event(
-            0,
+        task_state.trace_buffer.write_event(
+            None,
             Events::RingEnterEnd {
                 task_count: task_state.task_count as u32,
                 tag: ring_tag,
@@ -158,7 +158,7 @@ fn process_completions(
                 }
 
                 trace.write_event(
-                    pool_handle.task_index,
+                    Some(pool_handle.task_index),
                     Events::IoEnd {
                         result: match result {
                             Ok(_) => 0,

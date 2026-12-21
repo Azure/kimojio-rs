@@ -215,22 +215,25 @@ impl Task {
     }
 
     pub(crate) fn cancel_io_scope_completions(&self, mut task_state: TaskStateCellRef<'_>) {
-        self.io_scope_completions.use_mut(|io_scope_completions| {
-            let io_scope_completions = io_scope_completions
-                .as_mut()
-                .expect("must be called from an io_scope callback");
-            for completion in io_scope_completions.completions.drain(..) {
-                completion.cancel(&mut task_state);
-                task_state.return_completion(completion);
-            }
-            // flush the added SQE
-            task_state = crate::runtime::submit_and_complete_io_all(task_state, true);
+        // Completion and wake callbacks can register more work or cancel this scope again.
+        let batch = self.io_scope_completions.use_mut(|scope| {
+            std::mem::take(
+                scope
+                    .as_mut()
+                    .expect("must be called from an io_scope callback"),
+            )
+        });
+        for completion in batch.completions {
+            completion.cancel(&mut task_state);
+            task_state.return_completion(completion);
+        }
+        // flush the added SQE
+        task_state = crate::runtime::submit_and_complete_io_all(task_state, true);
 
-            for wait in io_scope_completions.waits.drain(..) {
-                wait.canceled.set(true);
-                task_state = wait.wake(task_state);
-            }
-        })
+        for wait in batch.waits {
+            wait.canceled.set(true);
+            task_state = wait.wake(task_state);
+        }
     }
 
     pub(crate) fn register_wait(&self, wait: &Rc<WaitData>) {

@@ -440,8 +440,19 @@ impl<Source: WaitSource> Future for WaitFuture<Source> {
                 link: LinkedListLink::new(),
             })
         });
-        // The future can move between tasks while it remains registered.
-        wait.waker.set(Some(Waiter::new(&task, cx.waker())));
+        // Cloning the new waker or dropping the old one can signal the source
+        // or cancel an existing registration. Finish both before committing to wait.
+        let waiter = Waiter::new(&task, cx.waker());
+        drop(wait.waker.take());
+        if wait.canceled.replace(false) {
+            this.unregister_canceled_wait();
+            return Poll::Ready(Err(CanceledError {}));
+        }
+        if source.is_complete() {
+            source.waiters().unregister(wait);
+            return Poll::Ready(Ok(this.source.take().unwrap()));
+        }
+        wait.waker.set(Some(waiter));
         source.waiters().register(wait);
         task.register_wait(wait);
         Poll::Pending
@@ -539,6 +550,56 @@ mod test {
         let lock = crate::AsyncReaderWriterLock::new(());
         let guard = lock.lock_write().await.unwrap();
         assert_cancel_handoff(lock.lock_write(), lock.lock_read(), || drop(guard));
+    }
+
+    #[crate::test]
+    async fn cancellation_waker_can_cancel_the_same_scope() {
+        struct CancelAgain;
+        impl std::task::Wake for CancelAgain {
+            fn wake(self: std::sync::Arc<Self>) {
+                operations::io_scope_cancel();
+            }
+        }
+
+        operations::io_scope(async || {
+            let event = AsyncEvent::new();
+            let mut wait = std::pin::pin!(event.wait());
+            let waker = std::task::Waker::from(std::sync::Arc::new(CancelAgain));
+            let mut cx = Context::from_waker(&waker);
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            operations::io_scope_cancel();
+            assert!(matches!(wait.poll(&mut cx), Poll::Ready(Err(_))));
+        })
+        .await;
+    }
+
+    #[crate::test]
+    async fn event_set_during_waker_clone_is_not_missed() {
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+
+        thread_local! {
+            static EVENT: AsyncEvent = AsyncEvent::new();
+        }
+        static SET_ON_CLONE: RawWakerVTable = RawWakerVTable::new(
+            |data| {
+                EVENT.with(AsyncEvent::set);
+                RawWaker::new(data, &SET_ON_CLONE)
+            },
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        // SAFETY: The callbacks only access thread-local state and never dereference data.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &SET_ON_CLONE)) };
+        EVENT.with(|event| {
+            event.reset();
+            let mut wait = std::pin::pin!(event.wait());
+            assert!(matches!(
+                wait.as_mut().poll(&mut Context::from_waker(&waker)),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(!event.waiting_tasks.any_waiting());
+        });
     }
 
     #[crate::test]

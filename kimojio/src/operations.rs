@@ -1154,7 +1154,7 @@ impl Future for SetYieldCpuFuture {
 
         match self.state {
             YieldFutureState::CreatedIo | YieldFutureState::CreatedCpu => {
-                let native = cx.waker().will_wake(&current_task.waker);
+                let native = current_task.will_wake(cx.waker());
                 if self.state == YieldFutureState::CreatedIo {
                     task_state.schedule_io(current_task);
                 } else {

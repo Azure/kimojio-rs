@@ -37,8 +37,11 @@ fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateC
     // reborrow immediately after the poll call.
     let task_state_ref = task_state.into_inner();
 
-    let mut context = std::task::Context::from_waker(&task.waker);
-    let complete = task.lifecycle.poll(&mut context).is_ready();
+    let complete = {
+        let wake = task.wake.borrow();
+        let mut context = std::task::Context::from_waker(&wake.as_ref().unwrap().waker);
+        task.lifecycle.poll(&mut context).is_ready()
+    };
 
     let mut task_state = if complete {
         TaskState::complete_task(task_state_ref, &task)
@@ -62,6 +65,11 @@ fn poll_task(task: Rc<Task>, mut task_state: TaskStateCellRef<'_>) -> TaskStateC
         },
     );
 
+    // Only the last reference can run destructors under the runtime borrow.
+    // An outstanding handle normally owns the result until its joiner runs.
+    if complete && Rc::strong_count(&task) == 1 {
+        task_state.completed_tasks.push_back(task);
+    }
     task_state
 }
 

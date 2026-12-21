@@ -4,8 +4,15 @@
 //! suspend and be woken up by I/O. There can be many pending futures per task.
 //!
 use std::{
-    cell::Cell, collections::VecDeque, mem::swap, os::fd::AsRawFd, panic::AssertUnwindSafe,
-    pin::Pin, rc::Rc, sync::Arc, thread::ThreadId,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    mem::swap,
+    os::fd::AsRawFd,
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    rc::Rc,
+    sync::Arc,
+    thread::ThreadId,
 };
 
 #[cfg(feature = "io_uring_cmd")]
@@ -23,7 +30,7 @@ use crate::{
     Completion, EAGAIN, EBUSY, EINTR, HandleTable, Index,
     async_event::{WaitData, WaitList},
     mut_in_place_cell::MutInPlaceCell,
-    task_ref::TaskWake,
+    task_ref::LocalWake,
     task_state_cell::{TaskStateCell, TaskStateCellRef},
     tracing::{EventEnvelope, Events},
     uring_stats::URingStats,
@@ -156,10 +163,7 @@ pub struct Task {
 
     // The identifier of this task.
     pub task_index: Index,
-    pub(crate) wake: Arc<TaskWake>,
-    // Compare against the exact waker passed to poll. Reconstructing one
-    // across codegen units can give will_wake a different vtable.
-    pub(crate) waker: std::task::Waker,
+    pub(crate) wake: RefCell<Option<LocalWake>>,
 
     // If a task is high priority and wakes up another task, that task will
     // inherit the high priority and will be scheduled immediately, without
@@ -185,6 +189,13 @@ pub(crate) struct IoScopeCompletions {
 }
 
 impl Task {
+    pub(crate) fn will_wake(&self, waker: &std::task::Waker) -> bool {
+        self.wake
+            .borrow()
+            .as_ref()
+            .is_some_and(|wake| wake.waker.will_wake(waker))
+    }
+
     pub(crate) fn replace_io_scope_completions(
         &self,
         mut new_completions: Option<IoScopeCompletions>,
@@ -232,7 +243,7 @@ impl Task {
 
     fn new<F>(
         future: F,
-        wake: Arc<TaskWake>,
+        wake: LocalWake,
         task_state: *const TaskState,
         activity_id: uuid::Uuid,
         tenant_id: uuid::Uuid,
@@ -245,9 +256,8 @@ impl Task {
             tenant_id: Cell::new(tenant_id),
             lifecycle: TaskLifecycle::new(future),
             joining_tasks: WaitList::new(),
-            task_index: wake.index,
-            waker: wake.clone().into(),
-            wake,
+            task_index: wake.index(),
+            wake: RefCell::new(Some(wake)),
             high_priority: Cell::new(false),
             // start at 1 as zero is reserved for RingEnter start/end
             tag: Cell::new(1),
@@ -554,6 +564,7 @@ pub struct TaskState {
 
     // All tasks
     pub tasks: HandleTable<Rc<Task>>,
+    spare_wakes: Vec<LocalWake>,
 
     pub completed_tasks: VecDeque<Rc<Task>>,
 
@@ -605,6 +616,7 @@ impl TaskState {
             remote_events: None,
             completion_pool: VecDeque::new(),
             tasks: HandleTable::new(),
+            spare_wakes: Vec::new(),
             completed_tasks: VecDeque::new(),
             probe,
             keep_running: true,
@@ -761,17 +773,18 @@ impl TaskState {
         F: Future + 'static,
     {
         let task_state_ptr = self as *const TaskState;
-        let events = self
-            .remote_events
-            .get_or_insert_with(|| crate::remote_event::RemoteEvents::for_ring(&self.ring));
         let task_index = self.tasks.insert_fn(|task_index| {
-            Task::new(
-                future,
-                TaskWake::new(task_index, self.thread_id, &events.wake),
-                task_state_ptr,
-                activity_id,
-                tenant_id,
-            )
+            // HandleTable reuses the most recently freed slot first.
+            let wake = self
+                .spare_wakes
+                .pop_if(|wake| wake.index() == task_index)
+                .unwrap_or_else(|| {
+                    let events = self.remote_events.get_or_insert_with(|| {
+                        crate::remote_event::RemoteEvents::for_ring(&self.ring)
+                    });
+                    LocalWake::new(task_index, self.thread_id, &events.wake)
+                });
+            Task::new(future, wake, task_state_ptr, activity_id, tenant_id)
         });
         let task = self.tasks.get(task_index).unwrap().clone(); // just added
         self.task_count += 1;
@@ -840,8 +853,11 @@ impl TaskState {
         // borrow after updating task state and especially invoking wakers,
         // as this may recursively need to borrow TaskStateCellRef.
         let mut this = cell.borrow_mut();
-        if let Some(task) = this.tasks.remove(task.wake.index) {
-            this.completed_tasks.push_back(task);
+        if let Some(task) = this.tasks.remove(task.task_index)
+            && let Some(wake) = task.wake.take()
+            && wake.can_reuse()
+        {
+            this.spare_wakes.push(wake);
         }
         this.task_count -= 1;
         this

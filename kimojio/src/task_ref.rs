@@ -12,28 +12,55 @@ use std::{
     thread::ThreadId,
 };
 
-/// Only this identity crosses threads. A retained waker owns neither the
-/// future nor the runtime, and its allocation distinguishes reused slots.
+/// Only this identity crosses threads. It owns neither the future nor the runtime.
 pub(crate) struct TaskWake {
-    pub(crate) index: Index,
+    index: Index,
     owner: ThreadId,
     runtime: Arc<Wake>,
     queued: AtomicBool,
 }
 
-impl TaskWake {
-    pub(crate) fn new(index: Index, owner: ThreadId, runtime: &Arc<Wake>) -> Arc<Self> {
-        Arc::new(Self {
+/// Keep the exact waker passed to poll. Recreating it in another codegen
+/// unit can change its vtable and break `will_wake` comparisons.
+pub(crate) struct LocalWake {
+    identity: Arc<TaskWake>,
+    pub(crate) waker: Waker,
+}
+
+impl LocalWake {
+    pub(crate) fn new(index: Index, owner: ThreadId, runtime: &Arc<Wake>) -> Self {
+        let identity = Arc::new(TaskWake {
             index,
             owner,
             runtime: runtime.clone(),
             queued: AtomicBool::new(false),
-        })
+        });
+        Self {
+            waker: identity.clone().into(),
+            identity,
+        }
     }
 
+    pub(crate) fn index(&self) -> Index {
+        self.identity.index
+    }
+
+    pub(crate) fn can_reuse(&self) -> bool {
+        // `identity` and `waker` each own one Arc. Every queued wake and
+        // escaped waker holds another. We never create Weak<TaskWake>, so
+        // once only this pair remains no other thread can acquire a clone.
+        Arc::strong_count(&self.identity) == 2
+    }
+}
+
+impl TaskWake {
     fn schedule(self: &Arc<Self>, state: &mut TaskState) {
         if let Some(task) = state.tasks.get(self.index)
-            && Arc::ptr_eq(self, &task.wake)
+            && task
+                .wake
+                .borrow()
+                .as_ref()
+                .is_some_and(|wake| Arc::ptr_eq(self, &wake.identity))
         {
             state.schedule_io(task.clone());
         }
@@ -74,16 +101,14 @@ impl Waiter {
     #[inline]
     pub(crate) fn will_wake(&self, waker: &Waker) -> bool {
         match self {
-            Self::Local(task) => task
-                .upgrade()
-                .is_some_and(|task| task.waker.will_wake(waker)),
+            Self::Local(task) => task.upgrade().is_some_and(|task| task.will_wake(waker)),
             Self::Custom(saved) => saved.will_wake(waker),
         }
     }
 
     #[inline]
     pub(crate) fn new(task: &Rc<Task>, waker: &Waker) -> Self {
-        if waker.will_wake(&task.waker) {
+        if task.will_wake(waker) {
             Self::Local(Rc::downgrade(task))
         } else {
             Self::Custom(waker.clone())
@@ -164,22 +189,63 @@ mod tests {
         let stale = spawn_task(poll_fn(|cx| Poll::Ready(cx.waker().clone())))
             .await
             .unwrap();
+        check_stale_waker(Some(stale)).await;
+    }
+
+    #[crate::test]
+    async fn queued_remote_wake_does_not_poll_a_replacement_task() {
+        spawn_task(poll_fn(|cx| {
+            // Run the joiner and its replacement before the next I/O pass
+            // dispatches the wake. Only the queue retains the old identity.
+            crate::operations::set_high_priority(true);
+            let waker = cx.waker().clone();
+            std::thread::spawn(move || waker.wake()).join().unwrap();
+            Poll::Ready(())
+        }))
+        .await
+        .unwrap();
+        crate::operations::set_high_priority(true);
+        check_stale_waker(None).await;
+    }
+
+    async fn check_stale_waker(stale: Option<Waker>) {
         let polls = Rc::new(Cell::new(0));
         let count = polls.clone();
         let replacement = spawn_task(poll_fn(move |_| {
             count.set(count.get() + 1);
-            Poll::<()>::Pending
+            if count.get() == 1 {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
         }));
+        crate::operations::set_high_priority(false);
         yield_io().await;
         assert_eq!(polls.get(), 1);
-        stale.wake_by_ref();
-        std::thread::spawn(move || stale.wake()).join().unwrap();
+        if let Some(stale) = stale {
+            stale.wake_by_ref();
+            std::thread::spawn(move || stale.wake()).join().unwrap();
+        }
         for _ in 0..3 {
             yield_io().await;
         }
         assert_eq!(polls.get(), 1);
         replacement.abort();
         assert!(replacement.await.is_err());
+    }
+
+    #[test]
+    fn retained_waker_cannot_wake_the_same_slot_in_a_later_run() {
+        let stale = crate::run(0, async {
+            spawn_task(poll_fn(|cx| Poll::Ready(cx.waker().clone())))
+                .await
+                .unwrap()
+        })
+        .unwrap()
+        .unwrap();
+        crate::run(0, check_stale_waker(Some(stale)))
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

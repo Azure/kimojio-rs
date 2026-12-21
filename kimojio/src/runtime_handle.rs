@@ -1,372 +1,336 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::{any::Any, cell::Cell, pin::Pin, rc::Rc};
-
-use crate::{
-    Errno, OwnedFd, TaskHandleError, message_pipe::IdMessagePipe, pointer_buffer::ZERO_ID,
+use std::{
+    panic::{AssertUnwindSafe, resume_unwind},
+    sync::{Arc, Mutex, Weak},
 };
-use futures::Future;
-use uuid::Uuid;
 
-use crate::{AsyncLock, MessagePipe, operations, pipe::bipipe, task::TaskState};
+use futures::{
+    FutureExt, SinkExt, StreamExt,
+    channel::{mpsc, oneshot},
+    future::{Either, select},
+};
 
-/// `RuntimeHandle` is a handle to an instance of the async runtime that lets
-/// you spawn tasks on it from another thread. Use `open_channel`,
-/// `open_channel_sync` or `uringtokio::UringRuntimeHandle::open_channel` to
-/// create a channel to spawn tasks on the runtime.  You will pass a closure
-/// that will receive values from the client thread but will be executed on the
-/// uringruntime thread.  Call `invoke` on the resulting channel to schedule
-/// work on uringruntime and get the result.
-///
-/// `invoke` and `invoke_sync` calls are serialized. If you need multiple calls
-/// to be in parallel, create multiple channels.
-///
-/// `open_channel` is for use from uringruntime tasks. `open_channel_sync` can
-/// be used from any thread but is a block and should not be used from any async
-/// task.  Given a `RuntimeHandle`, `uringtokio::UringRuntimeHandle::new` can be
-/// used to create a handle that can be used from tokio.
-///
-/// # Implementation
-///
-/// Each runtime creates a pipe pair. The runtime listens on the server end of the
-/// pipe for open channel requests. Channel requests consist of the server side of
-/// a pipe to listen on, and a closure from T to R. The runtime spawns a task that
-/// listens on the pipe for pointers to T, calls the closure to get R, and writes
-/// a pointer to R back to the pipe. On the client side, a ClientPipeHandle wraps
-/// the client side of the pipe, which is used to write pointers to T and read
-/// resulting pointers to R.
-///
-/// The client pipe handle serializes access to the pipe so that only one request
-/// at a time can be outstanding at the same time.
-#[derive(Clone)]
-pub struct RuntimeHandle {
-    client_pipe: MessagePipe<RuntimeServerRequestEnvelope, ()>,
+use crate::{Errno, operations, task::TaskState};
+
+// Only the factory crosses threads. The future it starts can own local state.
+type Job = Box<dyn FnOnce() + Send>;
+type Reply<R> = oneshot::Sender<std::thread::Result<R>>;
+
+pub(crate) struct Inbox {
+    sender: Arc<mpsc::Sender<Job>>,
+    receiver: mpsc::Receiver<Job>,
 }
 
-impl RuntimeHandle {
-    pub fn new(client_pipe: OwnedFd) -> Self {
+impl Inbox {
+    pub(crate) fn new() -> Self {
+        // futures mpsc reserves one slot per sender. Each client keeps one
+        // sender across calls, so no additional shared buffer is needed.
+        let (sender, receiver) = mpsc::channel(0);
         Self {
-            client_pipe: MessagePipe::new(client_pipe),
+            sender: Arc::new(sender),
+            receiver,
         }
     }
 
-    pub fn into_inner(self) -> OwnedFd {
-        self.client_pipe.into_inner()
+    pub(crate) fn handle(&self) -> RuntimeHandle {
+        RuntimeHandle {
+            sender: Arc::downgrade(&self.sender),
+        }
     }
 
-    /// Open a channel to the runtime. The closure `f` can be invoked on the
-    /// uringruntime by calling `invoke` on the resulting `RuntimeClientPipe`.
-    /// The parameter to invoke will be passed to `f` and the result from `f`
-    /// will be returned from invoke.
-    ///
-    /// This method should only be called from a task running on the uringruntime.
+    pub(crate) async fn run<F: Future>(self, main: F) -> F::Output {
+        let Self {
+            sender,
+            mut receiver,
+        } = self;
+        drop(operations::spawn_task(async move {
+            while let Some(start) = receiver.next().await {
+                start();
+            }
+        }));
+        // Handles may open clients until main finishes. Existing clients
+        // keep the dispatcher alive under ExitBehavior::WhenEmpty.
+        let _keep_open = sender;
+        main.await
+    }
+}
+
+/// Opens channels to a runtime before or during its next `block_on` call.
+/// A handle alone does not keep the runtime running.
+#[derive(Clone)]
+pub struct RuntimeHandle {
+    sender: Weak<mpsc::Sender<Job>>,
+}
+
+impl RuntimeHandle {
+    /// Open a client that invokes `f` on the destination runtime. The future
+    /// returned by `f` need not be `Send`. Use separate clients for parallel calls.
     pub async fn open_channel<F, T, R>(&self, f: F) -> Result<RuntimeClientPipe<T, R>, Errno>
     where
         F: AsyncFnMut(T) -> R + 'static + Send + Clone,
         T: Send + 'static,
         R: Send + 'static,
     {
-        let (client, server) = bipipe();
-        let request = create_open_request(server, f);
-        self.client_pipe.send_message(request).await?;
         Ok(RuntimeClientPipe {
-            pipe: AsyncLock::new(Some(IdMessagePipe::new(client))),
-            closed: Cell::new(false),
+            client: Some(self.client(f)?),
         })
     }
 
-    /// Like `open_channel` but can be called from any thread. This call blocks
-    /// and should not be called from any async task.
+    /// Open a client for blocking calls from outside an async runtime.
     pub fn open_channel_sync<F, T, R>(&self, f: F) -> Result<RuntimeClientPipeSync<T, R>, Errno>
     where
         F: AsyncFnMut(T) -> R + 'static + Send + Clone,
         T: Send + 'static,
         R: Send + 'static,
     {
-        let (client, server) = bipipe();
-        let request = create_open_request(server, f);
-        self.client_pipe.send_message_sync(request)?;
         Ok(RuntimeClientPipeSync {
-            pipe: std::sync::Mutex::new(IdMessagePipe::new(client)),
+            client: Mutex::new(self.client(f)?),
         })
     }
 
-    pub(crate) fn close_sync(&self) {
-        let message = Box::new(RuntimeServerRequestEnvelope::Shutdown);
-        let _ = self.client_pipe.send_message_sync(message);
+    fn client<F, T, R>(&self, f: F) -> Result<Client<T, R>, Errno>
+    where
+        F: AsyncFnMut(T) -> R + 'static + Send + Clone,
+        T: Send + 'static,
+        R: Send + 'static,
+    {
+        let sender = self.sender.upgrade().ok_or(Errno::PIPE)?;
+        Ok(Client {
+            sender: (*sender).clone(),
+            job: Box::new(move |value, reply| invocation(f.clone(), value, reply)),
+        })
     }
 }
 
-/// This pipe sends and receives messages from uringruntime server.
-/// The protocol on the pipe needs to match the logic in `fn invoke_loop`.
-pub struct RuntimeClientPipe<T: Send, R: Send> {
-    pipe: AsyncLock<Option<ReqClientPipe<T, R>>>,
-    closed: Cell<bool>,
+fn invocation<T, R>(
+    mut call: impl AsyncFnMut(T) -> R + Send + 'static,
+    value: T,
+    reply: Reply<R>,
+) -> Job
+where
+    T: Send + 'static,
+    R: Send + 'static,
+{
+    Box::new(move || {
+        drop(operations::spawn_task(async move {
+            let result = AssertUnwindSafe(async move { call(value).await })
+                .catch_unwind()
+                .await;
+            let _ = reply.send(result);
+        }));
+    })
 }
 
-impl<T: Send, R: Send> RuntimeClientPipe<T, R> {
+struct Client<T, R> {
+    sender: mpsc::Sender<Job>,
+    job: Box<dyn Fn(T, Reply<R>) -> Job + Send>,
+}
+
+impl<T, R> Client<T, R> {
+    async fn invoke(&mut self, value: T) -> Result<std::thread::Result<R>, Errno> {
+        // A canceled caller drops only its own reply. Its result cannot
+        // satisfy a later invocation on the same client.
+        let (reply, result) = oneshot::channel();
+        self.sender
+            .feed((self.job)(value, reply))
+            .await
+            .map_err(|_| Errno::PIPE)?;
+        result.await.map_err(|_| Errno::PIPE)
+    }
+}
+
+/// An asynchronous client for a function on another runtime.
+pub struct RuntimeClientPipe<T, R> {
+    client: Option<Client<T, R>>,
+}
+
+impl<T, R> RuntimeClientPipe<T, R> {
+    /// Run the function on the destination runtime and propagate its panic.
+    /// Dropping this future does not stop work already submitted.
     pub async fn invoke(&mut self, value: T) -> Result<R, Errno> {
-        let pipe = self.pipe.lock().await?;
-        let pipe = pipe.as_ref().expect("Do not call invoke after close");
-        // We are not utilizing the id here. We could get rid the pipe lock using id tracking.
-        pipe.send_message(ZERO_ID, Box::new(Some(value))).await?;
-        let (id, result) = pipe.recv_message().await?;
-        debug_assert_eq!(ZERO_ID, id);
-        let result = match *result {
-            Ok(result) => result,
-            // propagate panic from the uringruntime here...
-            Err(panic) => std::panic::resume_unwind(panic),
+        let call = self.client.as_mut().ok_or(Errno::PIPE)?.invoke(value);
+        let result = if let Some(canceled) = TaskState::register_scoped_call() {
+            match select(canceled, std::pin::pin!(call)).await {
+                Either::Left(_) => return Err(Errno::CANCELED),
+                Either::Right((result, _)) => result,
+            }
+        } else {
+            call.await
         };
-        Ok(result)
+        match result? {
+            Ok(result) => Ok(result),
+            Err(panic) => resume_unwind(panic),
+        }
     }
 
+    /// Release this client without waiting for the destination runtime.
     pub async fn close(&mut self) -> Result<(), Errno> {
-        let mut pipe = self.pipe.lock().await?;
-        let pipe = pipe
-            .take()
-            .expect("You must close a runtime client pipe only once");
-        pipe.send_message(ZERO_ID, Box::new(None)).await?;
-        self.closed.set(true);
+        self.client.take().ok_or(Errno::PIPE)?;
         Ok(())
     }
 }
 
-/// Similar to RuntimeClientPipe but with sync apis.
-pub struct RuntimeClientPipeSync<T: Send, R: Send> {
-    pipe: std::sync::Mutex<ReqClientPipe<T, R>>,
+/// A blocking client. Calls from multiple threads are serialized.
+pub struct RuntimeClientPipeSync<T, R> {
+    client: Mutex<Client<T, R>>,
 }
 
-impl<T: Send, R: Send> RuntimeClientPipeSync<T, R> {
+impl<T, R> RuntimeClientPipeSync<T, R> {
+    /// Block until the function returns or panics. Do not call from an async task.
     pub fn invoke(&self, value: T) -> Result<R, Errno> {
-        let pipe = self.pipe.lock().unwrap();
-        pipe.send_message_sync(ZERO_ID, Box::new(Some(value)))?;
-        let (id, result) = pipe.recv_message_sync()?;
-        debug_assert_eq!(id, ZERO_ID);
-        let result = match *result {
-            Ok(result) => result,
-            // propagate panic from the uringruntime here...
-            Err(panic) => std::panic::resume_unwind(panic),
-        };
-        Ok(result)
-    }
-}
-
-impl<T: Send, R: Send> Drop for RuntimeClientPipeSync<T, R> {
-    fn drop(&mut self) {
-        let pipe = &*self.pipe.lock().unwrap();
-        let _ = pipe.send_message_sync(ZERO_ID, Box::new(None));
-    }
-}
-
-pub enum RuntimeServerRequestEnvelope {
-    Open(OpenRequest),
-    Shutdown,
-}
-
-pub trait OpenRequestHandler: Send {
-    fn handle(&mut self, fd: OwnedFd) -> Pin<Box<dyn Future<Output = ()> + '_>>;
-}
-
-pub struct OpenRequest {
-    pub init: Box<dyn OpenRequestHandler>,
-    pub fd: OwnedFd,
-}
-
-pub struct OpenRequestHandlerImpl<T, R, F>
-where
-    T: Send,
-    R: Send,
-    F: FnOnce(Rc<ReqSeverPipe<T, R>>) -> Pin<Box<dyn Future<Output = ()>>> + 'static + Send,
-{
-    pub f: Option<F>,
-    pub _marker: std::marker::PhantomData<(T, R)>,
-}
-
-impl<T, R, F> OpenRequestHandler for OpenRequestHandlerImpl<T, R, F>
-where
-    T: Send,
-    R: Send,
-    F: FnOnce(Rc<ReqSeverPipe<T, R>>) -> Pin<Box<dyn Future<Output = ()>>> + 'static + Send,
-{
-    fn handle(&mut self, fd: OwnedFd) -> Pin<Box<dyn Future<Output = ()> + '_>> {
-        let pipe = Rc::new(IdMessagePipe::new(fd));
-        let f = self.f.take().unwrap();
-        Box::pin(async { f(pipe).await })
-    }
-}
-
-/// Pipe for reading argument T from client, and write result R back.
-/// Result box contains panic information of the execution of a task.
-type ReqSeverPipe<T, R> = IdMessagePipe<Result<R, Box<dyn Any + Send>>, Option<T>>;
-/// The reverse of ReqSeverPipe used by client.
-type ReqClientPipe<T, R> = IdMessagePipe<Option<T>, Result<R, Box<dyn Any + Send>>>;
-
-/// fd is the one end of the pipe that uringruntime read and wite messages.
-/// f is the task that can be invoked multiple times on uringruntim.
-pub fn create_open_request<F, T, R>(fd: OwnedFd, f: F) -> Box<RuntimeServerRequestEnvelope>
-where
-    F: AsyncFnMut(T) -> R + 'static + Send + Clone,
-    T: Send + 'static,
-    R: Send + 'static,
-{
-    let wrapper = |pipe: Rc<ReqSeverPipe<T, R>>| {
-        let pinned_future: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async move {
-            if let Err(e) = invoke_loop(pipe, f).await
-                && e.raw_os_error() != libc::EPIPE
-            {
-                panic!("Error reading from pipe: {e}");
-            }
-        });
-        pinned_future
-    };
-
-    let init = Box::new(OpenRequestHandlerImpl {
-        f: Some(wrapper),
-        _marker: std::marker::PhantomData,
-    });
-    Box::new(RuntimeServerRequestEnvelope::Open(OpenRequest { init, fd }))
-}
-
-pub async fn invoke_loop<F, T, R>(pipe: Rc<ReqSeverPipe<T, R>>, f: F) -> Result<(), Errno>
-where
-    F: AsyncFnMut(T) -> R + 'static + Send + Clone,
-    T: Send + 'static,
-    R: Send + 'static,
-{
-    loop {
-        // read the id from request and pass it back in the response.
-        let (id, request) = pipe.recv_message().await?;
-        match *request {
-            Some(value) => {
-                let mut f_cp = f.clone();
-                let pipe_cp = pipe.clone();
-                // Because each function may take a long time to execute,
-                // we spawn them in the background to achieve concurrency.
-                operations::spawn_task(async move {
-                    let result = operations::spawn_task(async move { f_cp(value).await }).await;
-                    let result = match result {
-                        Ok(result) => Ok(result),
-                        Err(TaskHandleError::Canceled) => panic!("canceled"),
-                        Err(TaskHandleError::Panic(panic)) => Err(panic),
-                    };
-                    let result = Box::new(result);
-                    if let Err(ec) = pipe_cp.send_message(id, result).await {
-                        if ec.raw_os_error() != libc::EPIPE {
-                            panic!("fail to write to pipe.")
-                        } else {
-                            // the channel is closed.
-                        }
-                    }
-                });
-            }
-            None => break,
+        let result = futures::executor::block_on(self.client.lock().unwrap().invoke(value))?;
+        match result {
+            Ok(result) => Ok(result),
+            Err(panic) => resume_unwind(panic),
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn schedule_runtime_server(
-    server_pipe: OwnedFd,
-    task_state: &mut TaskState,
-    activity_id: Uuid,
-    tenant_id: uuid::Uuid,
-) {
-    task_state.schedule_new(runtime_server(server_pipe), activity_id, tenant_id);
-}
-
-async fn runtime_server(server_pipe: OwnedFd) -> Result<(), Errno> {
-    let server = MessagePipe::<(), RuntimeServerRequestEnvelope>::new(server_pipe);
-    loop {
-        match *server.recv_message().await? {
-            RuntimeServerRequestEnvelope::Shutdown => return Ok(()),
-            RuntimeServerRequestEnvelope::Open(mut request) => {
-                operations::spawn_task(async move { request.init.handle(request.fd).await });
-            }
-        };
     }
 }
 
 #[cfg(test)]
 mod test {
-    use std::cell::Cell;
+    use std::{panic::AssertUnwindSafe, rc::Rc};
 
-    use crate::{Runtime, configuration::Configuration, operations};
+    use futures::{FutureExt, channel::oneshot};
+
+    use crate::{Errno, Runtime, configuration::Configuration, operations};
+
+    #[test]
+    fn invoke_runs_local_futures_and_propagates_panics() {
+        let mut runtime = Runtime::new(0, Configuration::new());
+        let handle = runtime.get_handle();
+        let owner = std::thread::current().id();
+        let result = runtime.block_on(async move {
+            let mut client = handle
+                .open_channel(async move |fail: bool| {
+                    let local = Rc::new(std::thread::current().id());
+                    operations::yield_io().await;
+                    assert!(!fail, "remote panic");
+                    *local
+                })
+                .await
+                .unwrap();
+            let panic = AssertUnwindSafe(client.invoke(true))
+                .catch_unwind()
+                .await
+                .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"remote panic"));
+            assert_eq!(client.invoke(false).await.unwrap(), owner);
+            client.close().await.unwrap();
+            assert_eq!(client.invoke(false).await, Err(Errno::PIPE));
+        });
+        assert!(matches!(result, Some(Ok(()))));
+    }
 
     #[test]
     fn invoke_test() {
-        thread_local! {
-            static VALUE: Cell<i32> = const { Cell::new(0) };
-        }
-
-        let mut runtime1 = Runtime::new(0, Configuration::new());
-        let thread = {
-            let handle = runtime1.get_handle();
-            std::thread::spawn(move || {
-                let mut runtime2 = Runtime::new(0, Configuration::new());
-                let result = runtime2.block_on(async move {
+        let mut runtime = Runtime::new(0, Configuration::new());
+        let handle = runtime.get_handle();
+        let owner = std::thread::current().id();
+        let (done, finished) = oneshot::channel();
+        let worker = std::thread::spawn(move || {
+            let mut other = Runtime::new(1, Configuration::new());
+            other
+                .block_on(async move {
                     let mut client = handle
-                        .open_channel(async move |value: i32| {
-                            // this runs on uring runtime
-                            VALUE.with(|v| v.set(value));
-                            value * 2
-                        })
+                        .open_channel(async |n: i32| (std::thread::current().id(), n * 2))
                         .await
                         .unwrap();
-                    let result = client.invoke(42).await.unwrap();
-                    assert_eq!(result, 84);
-                });
-                assert!(matches!(result, Some(Ok(()))));
-            })
-        };
-        let result = runtime1.block_on(async move {
-            loop {
-                let value = VALUE.with(|v| v.get());
-                if value != 0 {
-                    return value;
-                }
-                operations::sleep(std::time::Duration::from_millis(100))
-                    .await
-                    .unwrap();
-            }
+                    assert_eq!(client.invoke(42).await.unwrap(), (owner, 84));
+                    done.send(()).unwrap();
+                })
+                .unwrap()
+                .unwrap();
         });
-        assert!(matches!(result, Some(Ok(42))));
-        thread.join().unwrap();
+        runtime.block_on(finished).unwrap().unwrap().unwrap();
+        worker.join().unwrap();
     }
 
     #[test]
     fn invoke_sync_test() {
-        thread_local! {
-            static VALUE: Cell<i32> = const { Cell::new(0) };
-        }
-
         let mut runtime = Runtime::new(0, Configuration::new());
-        let thread = {
-            let handle = runtime.get_handle();
-            let client = handle
-                .open_channel_sync(async move |value: i32| {
-                    // this runs on uring runtime
-                    VALUE.with(|v| v.set(value));
-                    value * 2
-                })
-                .unwrap();
-            std::thread::spawn(move || {
-                let result = client.invoke(42).unwrap();
-                assert_eq!(result, 84);
+        let handle = runtime.get_handle();
+        let client = handle.open_channel_sync(async |n: i32| n * 2).unwrap();
+        let worker = std::thread::spawn(move || client.invoke(42));
+        runtime.block_on(async {}).unwrap().unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(84));
+        assert!(matches!(
+            handle.open_channel_sync(async |()| ()),
+            Err(Errno::PIPE)
+        ));
+    }
+
+    #[test]
+    fn shutdown_releases_a_blocked_caller() {
+        use crate::configuration::ExitBehavior;
+
+        let mut runtime = Runtime::new(
+            0,
+            Configuration::new().set_exit_behavior(ExitBehavior::WhenMainTaskCompletes),
+        );
+        let handle = runtime.get_handle();
+        let (started, ready) = oneshot::channel();
+        let client = handle
+            .open_channel_sync(async |started: oneshot::Sender<()>| {
+                started.send(()).unwrap();
+                std::future::pending::<()>().await
             })
-        };
-        let result = runtime.block_on(async move {
-            loop {
-                let value = VALUE.with(|v| v.get());
-                if value != 0 {
-                    return value;
-                }
-                operations::sleep(std::time::Duration::from_millis(100))
-                    .await
-                    .unwrap();
-            }
-        });
-        assert!(matches!(result, Some(Ok(42))));
-        thread.join().unwrap();
+            .unwrap();
+        let worker = std::thread::spawn(move || client.invoke(started));
+        runtime.block_on(ready).unwrap().unwrap().unwrap();
+        assert_eq!(worker.join().unwrap(), Err(Errno::PIPE));
+    }
+
+    #[test]
+    fn canceling_a_scope_stops_waiting_for_its_reply() {
+        let mut runtime = Runtime::new(0, Configuration::new());
+        let handle = runtime.get_handle();
+        runtime
+            .block_on(async move {
+                let mut client = handle.open_channel(async |n: i32| n).await.unwrap();
+                operations::io_scope(async || {
+                    let mut call = std::pin::pin!(client.invoke(1));
+                    assert!(futures::poll!(call.as_mut()).is_pending());
+                    operations::io_scope_cancel();
+                    assert_eq!(call.now_or_never(), Some(Err(Errno::CANCELED)));
+                })
+                .await;
+                assert_eq!(client.invoke(2).await, Ok(2));
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn scope_exit_cancels_a_call_polled_inside_it() {
+        let mut runtime = Runtime::new(0, Configuration::new());
+        let handle = runtime.get_handle();
+        runtime
+            .block_on(async move {
+                let mut client = handle.open_channel(async |n: i32| n).await.unwrap();
+                let mut call = std::pin::pin!(client.invoke(1));
+                operations::io_scope(async || {
+                    assert!(futures::poll!(call.as_mut()).is_pending());
+                })
+                .await;
+                assert_eq!(call.now_or_never(), Some(Err(Errno::CANCELED)));
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn abandoned_reply_does_not_reach_the_next_call() {
+        let mut runtime = Runtime::new(0, Configuration::new());
+        let handle = runtime.get_handle();
+        runtime
+            .block_on(async move {
+                let mut client = handle.open_channel(async |n: i32| n).await.unwrap();
+                assert!(client.invoke(1).now_or_never().is_none());
+                assert_eq!(client.invoke(2).await, Ok(2));
+            })
+            .unwrap()
+            .unwrap();
     }
 }

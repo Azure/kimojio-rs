@@ -13,6 +13,25 @@ use std::collections::BinaryHeap;
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
+/// Clamp virtual deadlines and clock advances to the same last representable instant.
+pub(crate) fn saturating_add(start: Instant, duration: Duration) -> Instant {
+    if let Some(end) = start.checked_add(duration) {
+        return end;
+    }
+    // Instant has no portable MAX. Search only when the requested interval overflows.
+    let mut low = Duration::ZERO;
+    let mut high = duration;
+    while high - low > Duration::from_nanos(1) {
+        let mid = low + (high - low) / 2;
+        if start.checked_add(mid).is_some() {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    start + low
+}
+
 /// Type alias for the idle advance callback.
 type IdleAdvanceFn = dyn FnMut(Instant, Option<Instant>) -> Option<Duration>;
 
@@ -121,11 +140,7 @@ impl VirtualClockState {
     /// wakers to call. The caller must release the `TaskState` borrow before
     /// calling `waker.wake()` to avoid re-entrancy issues.
     pub(crate) fn advance(&mut self, duration: Duration) -> (usize, Vec<Waker>) {
-        let new_time = self.current.checked_add(duration).unwrap_or_else(|| {
-            // Saturate rather than panic on extreme durations.
-            self.current + Duration::from_secs(365 * 24 * 3600 * 100)
-        });
-        self.advance_to(new_time)
+        self.advance_to(saturating_add(self.current, duration))
     }
 
     /// Advances virtual time to a specific instant.
@@ -137,9 +152,10 @@ impl VirtualClockState {
     /// Returns the count of expired timers and the wakers to call. The caller must
     /// release the `TaskState` borrow before calling `waker.wake()`.
     pub(crate) fn advance_to(&mut self, target: Instant) -> (usize, Vec<Waker>) {
-        if target > self.current {
-            self.current = target;
+        if target < self.current {
+            return (0, Vec::new());
         }
+        self.current = target;
 
         let mut expired = Vec::new();
         while let Some(timer) = self.timers.peek() {
@@ -251,11 +267,14 @@ pub(crate) struct VirtualSleepFuture {
     // Timer IDs start over at 1 each time the runtime enables a new clock.
     registration: Option<(u64, TimerId)>,
     cached_waker: Option<Waker>,
-    completed: bool,
-    /// Ensures at least one yield before completing, matching real-time
-    /// sleep's cooperative scheduling behavior. Without this, tight loops
-    /// on `sleep(Duration::ZERO)` would starve other tasks.
-    yielded_once: bool,
+    state: SleepState,
+}
+
+enum SleepState {
+    Waiting,
+    Yielded,
+    Canceled,
+    Completed,
 }
 
 impl VirtualSleepFuture {
@@ -264,8 +283,7 @@ impl VirtualSleepFuture {
             deadline,
             registration: None,
             cached_waker: None,
-            completed: false,
-            yielded_once: false,
+            state: SleepState::Waiting,
         }
     }
 
@@ -278,11 +296,13 @@ impl VirtualSleepFuture {
                 clock.cancel_timer(id);
             }
         }
-        self.completed = true;
+        if !self.is_terminated() {
+            self.state = SleepState::Canceled;
+        }
     }
 
     pub(crate) fn is_terminated(&self) -> bool {
-        self.completed
+        matches!(self.state, SleepState::Completed)
     }
 }
 
@@ -293,8 +313,13 @@ impl std::future::Future for VirtualSleepFuture {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        if self.completed {
-            panic!("polled after completion");
+        match self.state {
+            SleepState::Completed => panic!("polled after completion"),
+            SleepState::Canceled => {
+                self.state = SleepState::Completed;
+                return std::task::Poll::Ready(Err(rustix_uring::Errno::CANCELED));
+            }
+            SleepState::Waiting | SleepState::Yielded => {}
         }
 
         let (now, generation) = {
@@ -308,12 +333,12 @@ impl std::future::Future for VirtualSleepFuture {
             // scheduling. Real-time sleep always returns Pending on first
             // poll (timer hasn't fired yet). Without this, tight
             // `sleep(Duration::ZERO)` loops would starve other tasks.
-            if !self.yielded_once {
-                self.yielded_once = true;
+            if matches!(self.state, SleepState::Waiting) {
+                self.state = SleepState::Yielded;
                 cx.waker().wake_by_ref();
                 return std::task::Poll::Pending;
             }
-            self.completed = true;
+            self.state = SleepState::Completed;
             // Advancing the clock already removed this timer from the heap.
             self.registration.take();
             return std::task::Poll::Ready(Ok(()));
@@ -400,6 +425,41 @@ mod tests {
             index,
             order: order.clone(),
         }))
+    }
+
+    #[crate::test]
+    async fn repolling_preserves_order_and_replaces_only_a_changed_waker() {
+        use std::task::Context;
+
+        use crate::operations;
+        operations::virtual_clock_enable(true);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first = ordering_waker(1, &order);
+        let second = ordering_waker(2, &order);
+        let third = ordering_waker(3, &order);
+        let deadline = operations::virtual_clock_now() + Duration::from_secs(1);
+        let mut a = std::pin::pin!(operations::sleep_until(deadline));
+        let mut b = std::pin::pin!(operations::sleep_until(deadline));
+        let mut c = std::pin::pin!(operations::sleep_until(deadline));
+        for (sleep, waker) in [
+            (a.as_mut(), &first),
+            (b.as_mut(), &second),
+            (c.as_mut(), &second),
+        ] {
+            assert!(sleep.poll(&mut Context::from_waker(waker)).is_pending());
+        }
+        assert!(
+            a.as_mut()
+                .poll(&mut Context::from_waker(&first))
+                .is_pending()
+        );
+        assert!(
+            c.as_mut()
+                .poll(&mut Context::from_waker(&third))
+                .is_pending()
+        );
+        assert_eq!(operations::virtual_clock_advance_to(deadline), 3);
+        assert_eq!(*order.lock().unwrap(), [1, 2, 3]);
     }
 
     #[test]
@@ -551,10 +611,13 @@ mod tests {
         let mut state = VirtualClockState::new(start);
         state.advance(Duration::from_secs(10));
         let before = start + Duration::from_secs(5);
+        let (waker, _) = counting_waker();
+        state.register_timer(state.now(), waker);
         let (fired, wakers) = state.advance_to(before);
         assert_eq!(fired, 0);
         assert!(wakers.is_empty());
         assert_eq!(state.now(), start + Duration::from_secs(10));
+        assert_eq!(state.advance(Duration::ZERO).0, 1);
     }
 
     #[test]

@@ -1260,10 +1260,7 @@ pub fn sleep(duration: Duration) -> SleepFuture<'static> {
     #[cfg(feature = "virtual-clock")]
     {
         let now = crate::clock_now();
-        let deadline = now.checked_add(duration).unwrap_or_else(|| {
-            // Saturate to the maximum representable Instant rather than panicking.
-            now + Duration::from_secs(365 * 24 * 3600 * 100) // ~100 years
-        });
+        let deadline = crate::virtual_clock::saturating_add(now, duration);
         if let Some(vfut) = try_virtual_sleep(deadline) {
             return vfut;
         }

@@ -13,6 +13,7 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
+use futures::future::FusedFuture;
 use kimojio::TimeoutError;
 use kimojio::operations;
 
@@ -174,6 +175,8 @@ async fn cancel_method_prevents_timer_from_firing() {
         0,
         "timer should be cancelled after cancel()"
     );
+    assert_eq!(sleep.as_mut().await, Err(kimojio::Errno::CANCELED));
+    assert!(sleep.is_terminated());
 }
 
 // ── Regression: spurious wakeup preserves timer ordering (F-2) ───────
@@ -268,11 +271,28 @@ async fn past_deadline_sleep_completes_immediately() {
     operations::sleep_until(past).await.unwrap();
 }
 
-/// Tests that sleep(Duration::ZERO) completes without hanging.
 #[kimojio::test]
-async fn zero_duration_sleep_completes() {
+async fn zero_duration_sleep_yields_once_before_terminating() {
     operations::virtual_clock_enable(true);
-    operations::sleep(Duration::ZERO).await.unwrap();
+    let mut sleep = pin!(operations::sleep(Duration::ZERO));
+    assert_eq!(operations::poll_once(sleep.as_mut()).await, None);
+    assert!(!sleep.is_terminated());
+    assert_eq!(operations::poll_once(sleep.as_mut()).await, Some(Ok(())));
+    assert!(sleep.is_terminated());
+}
+
+#[kimojio::test]
+async fn extreme_durations_saturate_at_the_same_instant() {
+    operations::virtual_clock_enable(true);
+    let mut sleep = pin!(operations::sleep(Duration::MAX));
+    assert_eq!(operations::poll_once(sleep.as_mut()).await, None);
+    let century = Duration::from_secs(100 * 365 * 24 * 3600);
+    assert_eq!(operations::virtual_clock_advance(century), 0);
+    assert_eq!(operations::virtual_clock_advance(Duration::MAX), 1);
+    let end = operations::virtual_clock_now();
+    assert!(end.checked_add(Duration::from_nanos(1)).is_none());
+    assert_eq!(operations::virtual_clock_advance(Duration::MAX), 0);
+    assert_eq!(operations::virtual_clock_now(), end);
 }
 
 // ── Idle advance callback tests ──────────────────────────────────────

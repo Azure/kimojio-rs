@@ -27,11 +27,9 @@ pub mod configuration;
 mod errors;
 mod handle_table;
 pub mod io_type;
-mod message_pipe;
 mod mut_in_place_cell;
 pub mod operations;
 pub mod pipe;
-mod pointer_buffer;
 mod prefix_buffer;
 mod remote_event;
 pub mod resolver;
@@ -76,20 +74,12 @@ pub use errors::{
     CanceledError, ChannelError, TaskHandleError, TimeoutError, errno_from_task_handle_result,
 };
 pub use handle_table::{HandleTable, Index};
-pub use message_pipe::{
-    MessagePipe, MessagePipeReceiver, MessagePipeSender, make_message_pipe,
-    make_message_pipe_oneway, make_message_pipe_oneway_sync,
-};
 pub use mut_in_place_cell::MutInPlaceCell;
 use operations::kernel_version;
-use pointer_buffer::{pointer_from_buffer, pointer_to_buffer};
 pub use prefix_buffer::{BufferView, OwnedBuffer, PrefixBuffer, StaticBuffer};
 pub use resolver::{ResolveError, resolve};
 pub use runtime::Runtime;
-pub use runtime_handle::{
-    OpenRequest, OpenRequestHandlerImpl, RuntimeHandle, RuntimeServerRequestEnvelope,
-    create_open_request,
-};
+pub use runtime_handle::{RuntimeClientPipe, RuntimeClientPipeSync, RuntimeHandle};
 pub use rustix::fd::OwnedFd;
 use rustix::io_uring::io_uring_user_data;
 pub use rustix_uring::Errno;

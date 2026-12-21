@@ -186,6 +186,8 @@ pub struct Task {
 pub(crate) struct IoScopeCompletions {
     pub completions: Vec<Rc<Completion>>,
     pub waits: Vec<Rc<WaitData>>,
+    // Dropping the batch cancels outstanding cross-runtime calls.
+    calls: Vec<futures::channel::oneshot::Sender<()>>,
 }
 
 impl Task {
@@ -234,6 +236,9 @@ impl Task {
             wait.canceled.set(true);
             task_state = wait.wake(task_state);
         }
+        // Dropping a sender can invoke a custom waker.
+        drop(task_state);
+        drop(batch.calls);
     }
 
     pub(crate) fn register_wait(&self, wait: &Rc<WaitData>) {
@@ -306,8 +311,15 @@ pub struct Ring {
     saved_cqe: Option<CQE>,
 }
 
+#[derive(Clone, Copy)]
+enum WakeIssuer {
+    External,
+    EventFd,
+    MsgRing,
+}
+
 thread_local! {
-    static WAKE_ISSUER: Cell<bool> = const { Cell::new(false) };
+    static WAKE_ISSUER: Cell<WakeIssuer> = const { Cell::new(WakeIssuer::External) };
 }
 
 impl Ring {
@@ -337,7 +349,7 @@ impl Ring {
     /// Without a confirmed sender CQE, the caller must also signal eventfd.
     pub(crate) fn try_wake_peer(destination: &Arc<crate::OwnedFd>) -> bool {
         // Never initialize TASK_STATE on an external sender thread.
-        if !WAKE_ISSUER.get() {
+        if !matches!(WAKE_ISSUER.get(), WakeIssuer::MsgRing) {
             return false;
         }
         TaskState::try_with_mut(|state| state.ring.send_peer_wake(destination, &state.stats))
@@ -669,8 +681,27 @@ impl TaskState {
         let supported = self
             .probe
             .is_supported(rustix_uring::opcode::MsgRingData::CODE);
-        scopeguard::guard(WAKE_ISSUER.replace(supported), |previous| {
+        let issuer = if supported {
+            WakeIssuer::MsgRing
+        } else {
+            WakeIssuer::EventFd
+        };
+        scopeguard::guard(WAKE_ISSUER.replace(issuer), |previous| {
             WAKE_ISSUER.set(previous)
+        })
+    }
+
+    pub(crate) fn register_scoped_call() -> Option<futures::channel::oneshot::Receiver<()>> {
+        // A client can run on a foreign executor. Do not create rings there.
+        if matches!(WAKE_ISSUER.get(), WakeIssuer::External) {
+            return None;
+        }
+        let task = Self::get().current_task.clone()?;
+        task.io_scope_completions.use_mut(|scope| {
+            let scope = scope.as_mut()?;
+            let (cancel, canceled) = futures::channel::oneshot::channel();
+            scope.calls.push(cancel);
+            Some(canceled)
         })
     }
 

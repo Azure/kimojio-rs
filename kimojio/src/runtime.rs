@@ -1,14 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-use std::rc::Rc;
+use std::{cell::OnceCell, rc::Rc};
 
 use futures::Future;
 use rustix::thread::sched_getcpu;
 use rustix_uring::Errno;
 
 use crate::{
-    CompletionState, OwnedFd, RuntimeHandle, UserData,
+    CompletionState, RuntimeHandle, UserData,
     configuration::{BusyPoll, Configuration, ExitBehavior},
+    runtime_handle::Inbox,
     task::{Task, TaskState},
     task_state_cell::TaskStateCellRef,
     timer::Timer,
@@ -321,8 +322,7 @@ pub(crate) fn submit_and_complete_io(
 pub struct Runtime {
     busy_poll: BusyPoll,
     exit_behavior: ExitBehavior,
-    server_pipe: OwnedFd,
-    client_pipe: OwnedFd,
+    inbox: OnceCell<Inbox>,
     // Runtime is bound to a single thread and must not be sent across threads.
     // io_uring submission/completion queues, TaskState, and virtual clocks are
     // all thread-local resources.
@@ -339,18 +339,17 @@ impl Runtime {
         let mut task_state = TaskState::get();
         task_state.trace_buffer.thread_idx = thread_index;
         task_state.trace_buffer.trace_configuration = trace_buffer_manager;
-        let (server_pipe, client_pipe) = crate::pipe::bipipe();
         Self {
             busy_poll,
             exit_behavior,
-            server_pipe,
-            client_pipe,
+            inbox: OnceCell::new(),
             _not_send: std::marker::PhantomData,
         }
     }
 
+    /// Get a handle for the next call to `block_on`.
     pub fn get_handle(&self) -> RuntimeHandle {
-        RuntimeHandle::new(self.client_pipe.try_clone().unwrap())
+        self.inbox.get_or_init(Inbox::new).handle()
     }
 
     /// Runs the given future until completion.
@@ -371,25 +370,11 @@ impl Runtime {
         let activity_id = uuid::Uuid::new_v4();
         let tenant_id = uuid::Uuid::nil();
 
-        let task = {
-            let client_pipe = self.client_pipe.try_clone().unwrap();
-            task_state.schedule_new(
-                async move {
-                    let runtime_handle = RuntimeHandle::new(client_pipe);
-                    let _scope = scopeguard::guard((), |_| runtime_handle.close_sync());
-                    main.await
-                },
-                activity_id,
-                tenant_id,
-            )
+        let task = if let Some(inbox) = self.inbox.take() {
+            task_state.schedule_new(inbox.run(main), activity_id, tenant_id)
+        } else {
+            task_state.schedule_new(main, activity_id, tenant_id)
         };
-
-        crate::runtime_handle::schedule_runtime_server(
-            self.server_pipe.try_clone().unwrap(),
-            &mut task_state,
-            activity_id,
-            tenant_id,
-        );
 
         // A destructor can panic during cancellation. Release the loop's borrow
         // and tear down pending I/O before propagating that panic to the caller.
@@ -1163,8 +1148,7 @@ mod test {
         use futures::future::join_all;
         use std::time::Duration;
 
-        // Yield once so the runtime-server task starts its recv_message()
-        // read, establishing the steady-state baseline for in_flight_io.
+        // The first blocking enter arms the persistent remote-wake eventfd poll.
         operations::sleep(Duration::from_millis(1)).await.unwrap();
         let baseline = crate::task::TaskState::get().stats.in_flight_io.get();
 

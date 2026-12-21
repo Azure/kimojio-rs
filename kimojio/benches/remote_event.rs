@@ -138,6 +138,33 @@ async fn measure_wakes(producer_cpu: usize, count: usize, delay: Duration) {
     );
 }
 
+fn measure_invoke(cpu: usize) {
+    let mut runtime = kimojio::Runtime::new(0, kimojio::configuration::Configuration::new());
+    let handle = runtime.get_handle();
+    let (done, finished) = futures::channel::oneshot::channel();
+    let worker = std::thread::spawn(move || {
+        pin(cpu);
+        let client = handle.open_channel_sync(async |n: u64| n + 1).unwrap();
+        for n in 0..1000 {
+            assert_eq!(client.invoke(n).unwrap(), n + 1);
+        }
+        let count = 20_000;
+        let start = Instant::now();
+        for n in 0..count {
+            assert_eq!(client.invoke(n).unwrap(), n + 1);
+        }
+        let elapsed = start.elapsed();
+        drop(client);
+        done.send(()).unwrap();
+        elapsed.as_nanos() as f64 / count as f64
+    });
+    runtime.block_on(finished).unwrap().unwrap().unwrap();
+    println!(
+        "blocking invoke round trip: {:.1} ns",
+        worker.join().unwrap()
+    );
+}
+
 fn main() {
     // Nextest expects an empty list from benchmarks with no libtest cases.
     if std::env::args_os().any(|arg| arg == "--list") {
@@ -152,9 +179,14 @@ fn main() {
         return;
     };
     pin(first);
+    if std::env::args().any(|arg| arg == "--invoke-only") {
+        measure_invoke(last);
+        return;
+    }
     let wakes_only = std::env::args().any(|arg| arg == "--wakes-only");
     if !wakes_only {
         measure_read();
+        measure_invoke(last);
     }
     kimojio::run(0, async move {
         measure_wakes(last, 20_000, Duration::from_micros(15)).await;

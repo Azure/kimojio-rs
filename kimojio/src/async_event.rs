@@ -88,7 +88,8 @@ impl AsyncEvent {
     /// waiter will be woken. If a waiter is polled for any reason and it finds
     /// the event in the right state then it will proceed anyway.
     pub fn set_wake_one(&self) {
-        self.set_wake_n(1)
+        self.state.set(true);
+        self.waiting_tasks.wake_one();
     }
 
     /// Set the state of the event to "set" and wake up to at most `count`
@@ -103,19 +104,12 @@ impl AsyncEvent {
     /// Also note that using set_wake_n does not guarantee that only `count`
     /// waiters will be woken. If a waiter is polled for any reason and it finds
     /// the event in the right state then it will proceed anyway.
-    pub fn set_wake_n(&self, mut count: usize) {
+    pub fn set_wake_n(&self, count: usize) {
         self.state.set(true);
-        while count > 0 {
-            if self.waiting_tasks.wake_one() {
-                count -= 1;
-            } else {
-                break;
-            }
-        }
+        self.waiting_tasks.wake_up_to(count);
     }
 
-    /// Set the state of the event to "reset". This will have no effect on
-    /// waiters.
+    /// Reset the event and wake all current waiters to recheck its state.
     pub fn reset(&self) {
         self.state.set(false);
         self.waiting_tasks.wake_all();
@@ -152,35 +146,9 @@ impl AsyncEvent {
     ///
     /// This method is cancel safe.
     pub async fn wait_with_deadline(&self, deadline: Option<Instant>) -> Result<(), TimeoutError> {
-        if let Some(deadline) = deadline {
-            let wait_remaining = || match (
-                self.state.get(),
-                deadline.checked_duration_since(crate::clock_now()),
-            ) {
-                (true, _) => None,
-                (false, Some(remaining)) if !remaining.is_zero() => Some(remaining),
-                (false, _) => None,
-            };
-
-            while let Some(remaining) = wait_remaining() {
-                futures::select! {
-                    result = self.wait() => if let Err(_canceled_error) = result {
-                        return Err(TimeoutError::Canceled);
-                    },
-                    result = operations::sleep(remaining) => if result == Err(Errno::CANCELED) {
-                        return Err(TimeoutError::Canceled);
-                    }
-                }
-            }
-
-            if self.state.get() {
-                Ok(())
-            } else {
-                Err(TimeoutError::Timeout)
-            }
-        } else {
-            Ok(self.wait().await?)
-        }
+        self.waiting_tasks
+            .wait_until_with_deadline(|| self.is_set(), deadline)
+            .await
     }
 
     /// Wait for the event to be set or return immediately if it is already set.
@@ -241,6 +209,8 @@ impl FusedFuture for WaitAsyncEventFuture<'_> {
 }
 
 pub struct WaitData {
+    ticket: Cell<u64>,
+    pub(crate) scope_slot: Cell<usize>,
     pub activity_id: Uuid,
     waker: Cell<Option<Waiter>>,
     pub task_id: Index,
@@ -252,6 +222,19 @@ pub struct WaitData {
 intrusive_adapter!(pub WaitDataAdapter = Rc<WaitData>: WaitData { link => LinkedListLink });
 
 impl WaitData {
+    #[inline]
+    fn notify(&self) {
+        let state = TaskState::get();
+        state.write_event(
+            self.task_id,
+            Events::AsyncWaitEnd {
+                tag: self.tag,
+                activity_id: self.activity_id,
+            },
+        );
+        self.wake(state);
+    }
+
     #[inline]
     pub(crate) fn wake<'a>(&self, state: TaskStateCellRef<'a>) -> TaskStateCellRef<'a> {
         match self.waker.take() {
@@ -284,44 +267,115 @@ impl WaitSource for AsyncEventSource<'_> {
 #[derive(Default)]
 pub struct WaitList {
     wait_data: MutInPlaceCell<LinkedList<WaitDataAdapter>>,
+    next_ticket: Cell<u64>,
+}
+
+struct Condition<'a, F> {
+    waiters: &'a WaitList,
+    ready: F,
+}
+
+impl<F: Fn() -> bool> WaitSource for &Condition<'_, F> {
+    fn is_complete(&self) -> bool {
+        (self.ready)()
+    }
+
+    fn waiters(&self) -> &WaitList {
+        self.waiters
+    }
 }
 
 impl WaitList {
     pub fn new() -> Self {
         Self {
             wait_data: MutInPlaceCell::new(LinkedList::new(WaitDataAdapter::new())),
+            next_ticket: Cell::new(0),
         }
     }
 
-    /// Returns true if any tasks are waiting on this event. This is can be used
-    /// in advanced use cases for optimization.
+    /// Wait for the owner's state to permit progress. Check again after dropping
+    /// the waiter because a custom waker's destructor can change that state.
+    pub(crate) async fn wait_until(&self, ready: impl Fn() -> bool) -> Result<(), CanceledError> {
+        let condition = &Condition {
+            waiters: self,
+            ready,
+        };
+        while !condition.is_complete() {
+            WaitFuture::new(condition).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn wait_until_with_deadline(
+        &self,
+        ready: impl Fn() -> bool,
+        deadline: Option<Instant>,
+    ) -> Result<(), TimeoutError> {
+        let Some(deadline) = deadline else {
+            return Ok(self.wait_until(ready).await?);
+        };
+        let condition = &Condition {
+            waiters: self,
+            ready,
+        };
+        while !condition.is_complete() {
+            let remaining = deadline.saturating_duration_since(crate::clock_now());
+            if remaining.is_zero() {
+                return Err(TimeoutError::Timeout);
+            }
+            futures::select! {
+                result = WaitFuture::new(condition) => {
+                    result?;
+                },
+                result = operations::sleep(remaining) => if result == Err(Errno::CANCELED) {
+                    return Err(TimeoutError::Canceled);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether any tasks are registered on this list.
     pub fn any_waiting(&self) -> bool {
         self.wait_data.use_mut(|wait_data| !wait_data.is_empty())
     }
 
-    fn wake_one(&self) -> bool {
-        if let Some(task) = self.wait_data.use_mut(|wait_data| wait_data.pop_front()) {
-            let task_state = TaskState::get();
-            task_state.write_event(
-                task.task_id,
-                Events::AsyncWaitEnd {
-                    tag: task.tag,
-                    activity_id: task.activity_id,
-                },
-            );
-            task.wake(task_state);
-            true
-        } else {
-            false
-        }
+    pub(crate) fn wake_one(&self) -> bool {
+        let Some(wait) = self.wait_data.use_mut(|queue| queue.pop_front()) else {
+            return false;
+        };
+        wait.notify();
+        true
     }
 
     pub fn wake_all(&self) {
-        while self.wake_one() {}
+        self.wake_up_to(usize::MAX);
     }
 
+    // A callback can remove or enqueue waits. Stop at the first new FIFO
+    // ticket, even if the callback removed the original tail.
+    fn wake_up_to(&self, count: usize) {
+        let cutoff = self.next_ticket.get();
+        for _ in 0..count {
+            let Some(wait) = self.wait_data.use_mut(|queue| {
+                if queue.front().get()?.ticket.get() >= cutoff {
+                    return None;
+                }
+                queue.pop_front()
+            }) else {
+                break;
+            };
+            wait.notify();
+        }
+    }
+
+    #[inline]
     fn register(&self, wait_data: &Rc<WaitData>) {
         if !wait_data.link.is_linked() {
+            let ticket = self.next_ticket.get();
+            self.next_ticket
+                .set(ticket.checked_add(1).expect("wait ticket overflow"));
+            wait_data.ticket.set(ticket);
             self.wait_data.use_mut(|waiting_tasks| {
                 waiting_tasks.push_back(wait_data.clone());
             });
@@ -396,11 +450,19 @@ impl<Source: WaitSource> WaitFuture<Source> {
         self.source.as_ref()
     }
 
-    fn unregister_canceled_wait(&mut self) {
-        if let Some(wait_data) = self.wait_data.take()
-            && let Some(source) = &self.source
-        {
-            source.waiters().unregister(&wait_data);
+    #[inline]
+    fn unregister(&mut self) {
+        if let Some(wait) = self.wait_data.take() {
+            self.source.as_ref().unwrap().waiters().unregister(&wait);
+            // The I/O scope may retain this registration until scope exit.
+            drop(wait.waker.take());
+        }
+    }
+
+    fn cancel(&mut self) {
+        if self.wait_data.is_some() {
+            self.unregister();
+            let source = self.source.as_ref().unwrap();
             if source.is_complete() {
                 source.waiters().wake_all();
             }
@@ -411,27 +473,32 @@ impl<Source: WaitSource> WaitFuture<Source> {
 impl<Source: WaitSource> Future for WaitFuture<Source> {
     type Output = Result<Source, CanceledError>;
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(wait_data) = &self.wait_data
-            && wait_data.canceled.get()
+        let this = self.get_mut();
+        if this
+            .wait_data
+            .as_ref()
+            .is_some_and(|wait| wait.canceled.get())
         {
-            wait_data.canceled.set(false);
-            self.get_mut().unregister_canceled_wait();
+            this.cancel();
             return Poll::Ready(Err(CanceledError {}));
         }
 
-        let this = self.get_mut();
         let source = this
             .source
             .as_ref()
             .expect("It is not valid to poll a completed task.");
         if source.is_complete() {
+            this.unregister();
             return Poll::Ready(Ok(this.source.take().unwrap()));
         }
 
         let task = TaskState::get().get_current_task();
         let wait = this.wait_data.get_or_insert_with(|| {
             Rc::new(WaitData {
+                ticket: Cell::new(0),
+                scope_slot: Cell::new(0),
                 task_id: task.task_index,
                 activity_id: task.activity_id.get(),
                 tag: source as *const Source as u32,
@@ -440,16 +507,23 @@ impl<Source: WaitSource> Future for WaitFuture<Source> {
                 link: LinkedListLink::new(),
             })
         });
-        // Cloning the new waker or dropping the old one can signal the source
-        // or cancel an existing registration. Finish both before committing to wait.
+        if let Some(saved) = wait.waker.take() {
+            if saved.will_wake(cx.waker()) {
+                wait.waker.set(Some(saved));
+                task.register_wait(wait);
+                return Poll::Pending;
+            }
+            drop(saved);
+        }
+        // Dropping the old waker or cloning its replacement can signal the
+        // source or cancel an existing registration.
         let waiter = Waiter::new(&task, cx.waker());
-        drop(wait.waker.take());
-        if wait.canceled.replace(false) {
-            this.unregister_canceled_wait();
+        if wait.canceled.get() {
+            this.cancel();
             return Poll::Ready(Err(CanceledError {}));
         }
         if source.is_complete() {
-            source.waiters().unregister(wait);
+            this.unregister();
             return Poll::Ready(Ok(this.source.take().unwrap()));
         }
         wait.waker.set(Some(waiter));
@@ -467,7 +541,7 @@ impl<Source: WaitSource> FusedFuture for WaitFuture<Source> {
 
 impl<Source: WaitSource> Drop for WaitFuture<Source> {
     fn drop(&mut self) {
-        self.unregister_canceled_wait();
+        self.cancel();
     }
 }
 
@@ -486,6 +560,47 @@ mod test {
     use crate::{AsyncEvent, operations, run_test};
 
     use crate::test_support::{WakeCount, poll_counted};
+
+    #[crate::test]
+    async fn condition_wait_rechecks_readiness_after_each_wake() {
+        use std::sync::{Arc, atomic::Ordering};
+
+        let ready = Cell::new(false);
+        let waiters = super::WaitList::new();
+        let mut wait = std::pin::pin!(waiters.wait_until(|| ready.get()));
+        let wakes = Arc::new(WakeCount::default());
+        assert!(poll_counted(wait.as_mut(), &wakes).is_pending());
+
+        waiters.wake_all();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(poll_counted(wait.as_mut(), &wakes).is_pending());
+
+        ready.set(true);
+        waiters.wake_all();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 2);
+        assert_eq!(poll_counted(wait, &wakes), Poll::Ready(Ok(())));
+    }
+
+    #[crate::test]
+    async fn task_completion_notifies_pending_join() {
+        use std::sync::{Arc, atomic::Ordering};
+
+        let mut task = std::pin::pin!(operations::spawn_task(async { 42 }));
+        let wakes = Arc::new(WakeCount::default());
+        assert!(poll_counted(task.as_mut(), &wakes).is_pending());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+
+        // Drive the child independently of the join notification under test.
+        for _ in 0..100 {
+            operations::yield_io().await;
+            if task.is_complete() {
+                break;
+            }
+        }
+        assert!(task.is_complete());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(poll_counted(task, &wakes), Poll::Ready(Ok(42))));
+    }
 
     fn assert_cancel_handoff(first: impl Future, second: impl Future, release: impl FnOnce()) {
         let first_wakes = std::sync::Arc::new(WakeCount::default());
@@ -535,6 +650,118 @@ mod test {
         let lock = crate::AsyncReaderWriterLock::new(());
         let guard = lock.lock_write().await.unwrap();
         assert_cancel_handoff(lock.lock_write(), lock.lock_read(), || drop(guard));
+    }
+
+    #[crate::test]
+    async fn completed_wait_does_not_consume_the_next_wake() {
+        use futures::future::FusedFuture;
+        use std::sync::{Arc, atomic::Ordering};
+
+        let event = AsyncEvent::new();
+        let first_wakes = Arc::new(WakeCount::default());
+        let second_wakes = Arc::new(WakeCount::default());
+        let mut first = Box::pin(event.wait());
+        let mut second = Box::pin(event.wait_reset());
+        assert!(poll_counted(first.as_mut(), &first_wakes).is_pending());
+        assert!(!first.is_terminated());
+        assert!(event.any_waiting());
+        event.set_wake_n(0);
+        assert_eq!(
+            poll_counted(first.as_mut(), &first_wakes),
+            Poll::Ready(Ok(()))
+        );
+        assert!(first.is_terminated());
+        assert!(!event.any_waiting());
+        assert!(poll_counted(second.as_mut(), &second_wakes).is_pending());
+        event.reset();
+        assert_eq!(first_wakes.0.load(Ordering::SeqCst), 0);
+        assert_eq!(second_wakes.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[crate::test]
+    async fn dropping_a_scoped_wait_releases_its_waker_before_cancellation() {
+        use std::sync::{Arc, atomic::Ordering};
+
+        let wakes = Arc::new(WakeCount::default());
+        operations::io_scope(async || {
+            let event = AsyncEvent::new();
+            let mut wait = Box::pin(event.wait());
+            assert!(poll_counted(wait.as_mut(), &wakes).is_pending());
+            drop(wait);
+            assert_eq!(Arc::strong_count(&wakes), 1);
+            operations::io_scope_cancel();
+        })
+        .await;
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[crate::test]
+    async fn repoll_with_same_waker_registers_in_new_scope() {
+        use std::sync::{Arc, atomic::Ordering};
+
+        let event = AsyncEvent::new();
+        let wakes = Arc::new(WakeCount::default());
+        let mut wait = Box::pin(event.wait());
+        assert!(poll_counted(wait.as_mut(), &wakes).is_pending());
+        operations::io_scope(async || {
+            assert!(poll_counted(wait.as_mut(), &wakes).is_pending());
+        })
+        .await;
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            poll_counted(wait.as_mut(), &wakes),
+            Poll::Ready(Err(_))
+        ));
+    }
+
+    #[crate::test]
+    async fn wake_all_does_not_wake_a_wait_registered_by_a_callback() {
+        use std::sync::{Arc, atomic::Ordering};
+        use std::task::{Wake, Waker};
+
+        type Wait = Pin<Box<dyn Future<Output = ()>>>;
+        thread_local! {
+            static NEXT: std::cell::RefCell<Option<Wait>> = const { std::cell::RefCell::new(None) };
+        }
+        struct Register(Arc<WakeCount>);
+        impl Wake for Register {
+            fn wake(self: Arc<Self>) {
+                let waker = Waker::from(self.0.clone());
+                NEXT.with_borrow_mut(|next| {
+                    let wait = next.as_mut().unwrap();
+                    assert!(
+                        wait.as_mut()
+                            .poll(&mut Context::from_waker(&waker))
+                            .is_pending()
+                    );
+                });
+            }
+        }
+
+        let event = Rc::new(AsyncEvent::new());
+        let other = event.clone();
+        NEXT.set(Some(Box::pin(
+            async move { other.wait_reset().await.unwrap() },
+        )));
+        let mut first = Box::pin(event.wait());
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::new(Register(wakes.clone())));
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let mut second = Box::pin(event.wait());
+        let second_wakes = Arc::new(WakeCount::default());
+        assert!(poll_counted(second.as_mut(), &second_wakes).is_pending());
+        event.set();
+        let next = NEXT.take().unwrap();
+        assert_eq!(second_wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        event.reset();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        crate::test_support::assert_ready(next);
     }
 
     #[crate::test]

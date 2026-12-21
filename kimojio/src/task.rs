@@ -238,8 +238,15 @@ impl Task {
 
     pub(crate) fn register_wait(&self, wait: &Rc<WaitData>) {
         self.io_scope_completions.use_mut(|io_scope_completions| {
-            if let Some(io_scope_completions) = io_scope_completions {
-                io_scope_completions.waits.push(wait.clone());
+            // A wait may move between scopes. Its cached slot is only a hint.
+            if let Some(scope) = io_scope_completions
+                && !scope
+                    .waits
+                    .get(wait.scope_slot.get())
+                    .is_some_and(|registered| Rc::ptr_eq(registered, wait))
+            {
+                wait.scope_slot.set(scope.waits.len());
+                scope.waits.push(wait.clone());
             }
         })
     }

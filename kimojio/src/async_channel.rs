@@ -456,13 +456,10 @@ impl<T> Default for AsyncChannel<T> {
 mod test {
     use std::{
         future::Future,
-        pin::{Pin, pin},
+        pin::pin,
         rc::Rc,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        task::{Context, Poll, Wake, Waker},
+        sync::{Arc, atomic::Ordering},
+        task::Poll,
     };
 
     use super::{
@@ -471,19 +468,7 @@ mod test {
     };
     use crate::operations;
 
-    #[derive(Default)]
-    struct WakeCount(AtomicUsize);
-
-    impl Wake for WakeCount {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn poll_counted<F: Future>(future: Pin<&mut F>, count: &Arc<WakeCount>) -> Poll<F::Output> {
-        let waker = Waker::from(count.clone());
-        future.poll(&mut Context::from_waker(&waker))
-    }
+    use crate::test_support::{WakeCount, assert_ready, expect_progress, poll_counted};
 
     #[derive(Default)]
     struct AsyncBiChannel<T> {
@@ -524,9 +509,11 @@ mod test {
         let t1 = {
             operations::spawn_task(async move {
                 loop {
-                    let message = server.recv().await.unwrap();
+                    let message = expect_progress(server.recv()).await.unwrap();
                     if message > 0 {
-                        server.send(message + 1).await.expect("channel closed");
+                        expect_progress(server.send(message + 1))
+                            .await
+                            .expect("channel closed");
                     } else {
                         break;
                     }
@@ -535,13 +522,17 @@ mod test {
         };
 
         for message in 1..10 {
-            client.send(message).await.expect("channel closed");
-            let response = client.recv().await.unwrap();
+            expect_progress(client.send(message))
+                .await
+                .expect("channel closed");
+            let response = expect_progress(client.recv()).await.unwrap();
             assert_eq!(response, message + 1);
         }
 
-        client.send(-1).await.expect("channel closed");
-        t1.await.unwrap();
+        expect_progress(client.send(-1))
+            .await
+            .expect("channel closed");
+        expect_progress(t1).await.unwrap();
     }
 
     #[crate::test]
@@ -554,10 +545,12 @@ mod test {
                     {
                         message
                     } else {
-                        server.recv().await.unwrap()
+                        expect_progress(server.recv()).await.unwrap()
                     };
                     if message > 0 {
-                        server.send(message + 1).await.expect("channel closed");
+                        expect_progress(server.send(message + 1))
+                            .await
+                            .expect("channel closed");
                     } else {
                         break;
                     }
@@ -567,20 +560,24 @@ mod test {
 
         for message in 1..10 {
             for _ in 0..2 {
-                client.send(message).await.expect("channel closed");
+                expect_progress(client.send(message))
+                    .await
+                    .expect("channel closed");
             }
             for _ in 0..2 {
                 let response = if let Some(response) = client.try_recv().expect("channel closed") {
                     response
                 } else {
-                    client.recv().await.unwrap()
+                    expect_progress(client.recv()).await.unwrap()
                 };
                 assert_eq!(response, message + 1);
             }
         }
 
-        client.send(-1).await.expect("channel closed");
-        t1.await.unwrap();
+        expect_progress(client.send(-1))
+            .await
+            .expect("channel closed");
+        expect_progress(t1).await.unwrap();
     }
 
     #[crate::test]
@@ -590,7 +587,7 @@ mod test {
         let t1 = {
             operations::spawn_task(async move {
                 loop {
-                    let message = channel1_rx.recv().await.unwrap();
+                    let message = expect_progress(channel1_rx.recv()).await.unwrap();
                     if message > 0 {
                         channel2_tx.send(message + 1).unwrap();
                     } else {
@@ -602,21 +599,21 @@ mod test {
 
         for message in 1..10 {
             channel1_tx.send(message).unwrap();
-            let response = channel2_rx.recv().await.unwrap();
+            let response = expect_progress(channel2_rx.recv()).await.unwrap();
             assert_eq!(response, message + 1);
         }
 
         for message in 1..10 {
             channel1_tx.send(message).unwrap();
             channel1_tx.send(10 * message).unwrap();
-            let response = channel2_rx.recv().await.unwrap();
+            let response = expect_progress(channel2_rx.recv()).await.unwrap();
             assert_eq!(response, message + 1);
-            let response = channel2_rx.recv().await.unwrap();
+            let response = expect_progress(channel2_rx.recv()).await.unwrap();
             assert_eq!(response, 10 * message + 1);
         }
 
         channel1_tx.send(-1).unwrap();
-        t1.await.unwrap();
+        expect_progress(t1).await.unwrap();
     }
 
     #[crate::test]
@@ -626,9 +623,9 @@ mod test {
         channel1_tx.send(2).unwrap();
         drop(channel1_tx);
 
-        assert_eq!(1, channel1_rx.recv().await.unwrap());
-        assert_eq!(2, channel1_rx.recv().await.unwrap());
-        assert_eq!(Err(ChannelError::Closed), channel1_rx.recv().await);
+        assert_eq!(1, assert_ready(channel1_rx.recv()).unwrap());
+        assert_eq!(2, assert_ready(channel1_rx.recv()).unwrap());
+        assert_eq!(Err(ChannelError::Closed), assert_ready(channel1_rx.recv()));
     }
     #[crate::test]
     async fn test_send_when_receiver_dropped() {
@@ -673,14 +670,17 @@ mod test {
         let (tx, rx) = async_channel();
         tx.try_send(1).unwrap();
 
+        let wakes = Arc::new(WakeCount::default());
         let mut send = pin!(tx.send(2));
-        assert_eq!(Poll::Pending, futures::poll!(send.as_mut()));
+        assert_eq!(Poll::Pending, poll_counted(send.as_mut(), &wakes));
         assert_eq!(Ok(Some(1)), rx.try_recv());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
         tx.try_send(3).unwrap();
-        assert_eq!(Poll::Pending, futures::poll!(send.as_mut()));
+        assert_eq!(Poll::Pending, poll_counted(send.as_mut(), &wakes));
 
         assert_eq!(Ok(Some(3)), rx.try_recv());
-        assert_eq!(Poll::Ready(Ok(())), futures::poll!(send.as_mut()));
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 2);
+        assert_eq!(Poll::Ready(Ok(())), poll_counted(send.as_mut(), &wakes));
         assert_eq!(Ok(Some(2)), rx.try_recv());
         assert_eq!(Ok(None), rx.try_recv());
     }
@@ -838,16 +838,16 @@ mod test {
     #[crate::test]
     async fn test_async_channel_recv_when_sender_dropped() {
         let (channel1_tx, channel1_rx) = async_channel();
-        channel1_tx.send(1).await.unwrap();
+        assert_ready(channel1_tx.send(1)).unwrap();
         drop(channel1_tx);
 
-        assert_eq!(1, channel1_rx.recv().await.unwrap());
-        assert_eq!(Err(ChannelError::Closed), channel1_rx.recv().await);
+        assert_eq!(1, assert_ready(channel1_rx.recv()).unwrap());
+        assert_eq!(Err(ChannelError::Closed), assert_ready(channel1_rx.recv()));
 
         let (channel1_tx, channel1_rx) = async_channel::<i32>();
         drop(channel1_tx);
 
-        assert_eq!(Err(ChannelError::Closed), channel1_rx.recv().await);
+        assert_eq!(Err(ChannelError::Closed), assert_ready(channel1_rx.recv()));
     }
 
     #[crate::test]
@@ -860,7 +860,7 @@ mod test {
         }
 
         for i in 1..=10 {
-            let received = rx.recv().await.unwrap();
+            let received = assert_ready(rx.recv()).unwrap();
             assert_eq!(received, i);
         }
     }
@@ -883,7 +883,7 @@ mod test {
         assert_eq!(tx.len(), 3);
 
         // Receive one message
-        let msg = rx.recv().await.unwrap();
+        let msg = assert_ready(rx.recv()).unwrap();
         assert_eq!(msg, 1);
         assert_eq!(tx.len(), 2);
 
@@ -891,13 +891,13 @@ mod test {
         tx.close();
 
         // Should still be able to receive existing messages
-        let msg = rx.recv().await.unwrap();
+        let msg = assert_ready(rx.recv()).unwrap();
         assert_eq!(msg, 2);
-        let msg = rx.recv().await.unwrap();
+        let msg = assert_ready(rx.recv()).unwrap();
         assert_eq!(msg, 3);
 
         // Now should get channel closed error
-        assert_eq!(Err(ChannelError::Closed), rx.recv().await);
+        assert_eq!(Err(ChannelError::Closed), assert_ready(rx.recv()));
 
         // After close, sending should fail and return the message
         assert_eq!(Err(42), tx.send(42));
@@ -915,10 +915,10 @@ mod test {
         assert_eq!(Err(3), tx.send(3));
 
         // Previously queued message is still receivable
-        assert_eq!(Ok(1), rx.recv().await);
+        assert_eq!(Ok(1), assert_ready(rx.recv()));
 
         // No more messages — channel is closed
-        assert_eq!(Err(ChannelError::Closed), rx.recv().await);
+        assert_eq!(Err(ChannelError::Closed), assert_ready(rx.recv()));
     }
 
     #[crate::test]
@@ -933,8 +933,8 @@ mod test {
         assert_eq!(Err(2), tx1.send(2));
         assert_eq!(Err(3), tx2.send(3));
 
-        assert_eq!(Ok(1), rx.recv().await);
-        assert_eq!(Err(ChannelError::Closed), rx.recv().await);
+        assert_eq!(Ok(1), assert_ready(rx.recv()));
+        assert_eq!(Err(ChannelError::Closed), assert_ready(rx.recv()));
     }
 
     #[crate::test]
@@ -976,17 +976,12 @@ mod test {
         assert_eq!(result, 123);
 
         // Test no deadline (should behave like normal recv)
-        let send_task = operations::spawn_task(async move {
-            tx.send(456).unwrap();
-        });
-
-        let recv_task = operations::spawn_task(async move {
-            let result = rx.recv_with_deadline(None).await.unwrap();
-            assert_eq!(result, 456);
-        });
-
-        send_task.await.unwrap();
-        recv_task.await.unwrap();
+        let wakes = Arc::new(WakeCount::default());
+        let mut recv = pin!(rx.recv_with_deadline(None));
+        assert_eq!(poll_counted(recv.as_mut(), &wakes), Poll::Pending);
+        tx.send(456).unwrap();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(assert_ready(recv), Ok(456));
     }
 
     #[crate::test]
@@ -999,19 +994,19 @@ mod test {
         tx_clone.send(2).unwrap();
 
         // Receive both messages
-        assert_eq!(1, rx.recv().await.unwrap());
-        assert_eq!(2, rx.recv().await.unwrap());
+        assert_eq!(1, assert_ready(rx.recv()).unwrap());
+        assert_eq!(2, assert_ready(rx.recv()).unwrap());
 
         // Drop original sender
         drop(tx);
 
         // Clone should still work
         tx_clone.send(3).unwrap();
-        assert_eq!(3, rx.recv().await.unwrap());
+        assert_eq!(3, assert_ready(rx.recv()).unwrap());
 
         // Drop clone - now channel should close
         drop(tx_clone);
-        assert_eq!(Err(ChannelError::Closed), rx.recv().await);
+        assert_eq!(Err(ChannelError::Closed), assert_ready(rx.recv()));
     }
 
     #[crate::test]
@@ -1021,16 +1016,16 @@ mod test {
 
         // Test that both senders work
         let send_task1 = operations::spawn_task(async move {
-            tx.send(1).await.unwrap();
+            expect_progress(tx.send(1)).await.unwrap();
         });
 
         let send_task2 = operations::spawn_task(async move {
-            tx_clone.send(2).await.unwrap();
+            expect_progress(tx_clone.send(2)).await.unwrap();
         });
 
         let recv_task = operations::spawn_task(async move {
-            let msg1 = rx.recv().await.unwrap();
-            let msg2 = rx.recv().await.unwrap();
+            let msg1 = expect_progress(rx.recv()).await.unwrap();
+            let msg2 = expect_progress(rx.recv()).await.unwrap();
 
             // Messages could arrive in any order
             let mut msgs = vec![msg1, msg2];
@@ -1038,9 +1033,9 @@ mod test {
             assert_eq!(msgs, vec![1, 2]);
         });
 
-        send_task1.await.unwrap();
-        send_task2.await.unwrap();
-        recv_task.await.unwrap();
+        expect_progress(send_task1).await.unwrap();
+        expect_progress(send_task2).await.unwrap();
+        expect_progress(recv_task).await.unwrap();
     }
 
     #[crate::test]
@@ -1049,21 +1044,21 @@ mod test {
         let tx_clone = tx.clone();
 
         // Send message with first sender and receive it
-        tx.send(1).await.unwrap();
-        assert_eq!(1, rx.recv().await.unwrap());
+        assert_ready(tx.send(1)).unwrap();
+        assert_eq!(1, assert_ready(rx.recv()).unwrap());
 
         // Drop original sender
         drop(tx);
 
         // Clone should still work
-        tx_clone.send(2).await.unwrap();
-        assert_eq!(2, rx.recv().await.unwrap());
+        assert_ready(tx_clone.send(2)).unwrap();
+        assert_eq!(2, assert_ready(rx.recv()).unwrap());
 
         // Now drop clone - channel should close
         drop(tx_clone);
 
         // Channel should now be closed
-        assert_eq!(Err(ChannelError::Closed), rx.recv().await);
+        assert_eq!(Err(ChannelError::Closed), assert_ready(rx.recv()));
     }
 
     #[crate::test]
@@ -1084,7 +1079,7 @@ mod test {
         // Receive all messages
         let mut received = Vec::new();
         for _ in 0..4 {
-            received.push(rx.recv().await.unwrap());
+            received.push(assert_ready(rx.recv()).unwrap());
         }
         received.sort();
         assert_eq!(received, vec![1, 2, 3, 4]);
@@ -1096,11 +1091,11 @@ mod test {
 
         // Last sender should still work
         tx3.send(5).unwrap();
-        assert_eq!(5, rx.recv().await.unwrap());
+        assert_eq!(5, assert_ready(rx.recv()).unwrap());
 
         // Drop last sender
         drop(tx3);
-        assert_eq!(Err(ChannelError::Closed), rx.recv().await);
+        assert_eq!(Err(ChannelError::Closed), assert_ready(rx.recv()));
     }
 
     #[crate::test]
@@ -1117,7 +1112,7 @@ mod test {
         }
 
         // Receive the first message
-        assert_eq!(1, rx.recv().await.unwrap());
+        assert_eq!(1, assert_ready(rx.recv()).unwrap());
 
         // Now second send should succeed
         assert_eq!(Ok(()), tx.try_send(2));

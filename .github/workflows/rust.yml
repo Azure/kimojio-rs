@@ -39,11 +39,16 @@ jobs:
     - name: Build
       run: cargo +${{ matrix.rust }} clippy --locked --all-targets -- -D warnings
 
+    - name: Install nextest
+      uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      with:
+        tool: cargo-nextest
+
     - name: Run tests
-      run: cargo +${{ matrix.rust }} test --locked --all-targets
+      run: cargo +${{ matrix.rust }} nextest run --locked --all-targets
 
     - name: Run virtual-clock tests
-      run: cargo +${{ matrix.rust }} test --locked --all-targets --features virtual-clock
+      run: cargo +${{ matrix.rust }} nextest run --locked --all-targets --features virtual-clock
 
     - name: Check docs
       run: cargo +${{ matrix.rust }} test --locked --doc
@@ -73,8 +78,8 @@ jobs:
     - name: Install cargo-llvm-cov
       uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
       with:
-        tool: cargo-llvm-cov
+        tool: cargo-llvm-cov,cargo-nextest
 
     - name: Coverage summary
       run: |
-        cargo llvm-cov --locked --workspace --summary-only
+        cargo llvm-cov nextest --locked --workspace --summary-only

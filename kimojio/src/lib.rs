@@ -43,6 +43,8 @@ pub mod task;
 pub mod task_pool;
 mod task_ref;
 mod task_state_cell;
+#[cfg(test)]
+mod test_support;
 pub mod timer;
 #[cfg(feature = "tls")]
 pub mod tlscontext;

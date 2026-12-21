@@ -346,8 +346,31 @@ impl SplittableStream for BufferStream {
 #[cfg(test)]
 mod test {
     use super::{BufferPipe, BufferStream};
-    use crate::{AsyncStreamRead, AsyncStreamWrite, Errno, SplittableStream, operations};
-    use std::{pin::pin, rc::Rc, task::Poll};
+    use crate::test_support::{WakeCount, assert_ready, expect_progress, poll_counted};
+    use crate::{AsyncStreamRead, AsyncStreamWrite, Errno, SplittableStream};
+    use std::{
+        pin::pin,
+        sync::{Arc, atomic::Ordering},
+        task::Poll,
+    };
+
+    #[crate::test]
+    async fn wrapped_write_stops_before_unread_bytes() {
+        let (mut reader, mut writer) = BufferPipe::new();
+        assert_ready(writer.write(&[1; 1024], None)).unwrap();
+        assert_ready(reader.read(&mut [0; 3], None)).unwrap();
+        let mut write = pin!(writer.write(b"abcd", None));
+        let wakes = Arc::new(WakeCount::default());
+        assert_eq!(poll_counted(write.as_mut(), &wakes), Poll::Pending);
+        let mut rest = [0; 1021];
+        assert_ready(reader.read(&mut rest, None)).unwrap();
+        assert_eq!(rest, [1; 1021]);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert_ready(write).unwrap();
+        let mut tail = [0; 4];
+        assert_ready(reader.read(&mut tail, None)).unwrap();
+        assert_eq!(&tail, b"abcd");
+    }
 
     #[crate::test]
     async fn peer_close_last_pipe_drop_wakes_reader() {
@@ -368,7 +391,7 @@ mod test {
     async fn peer_close_last_pipe_drop_wakes_writer() {
         let (mut writer, peer) = BufferPipe::new();
         let last_peer = peer.clone();
-        writer.write(&[1; 1024], None).await.unwrap();
+        assert_ready(writer.write(&[1; 1024], None)).unwrap();
         let mut write = pin!(writer.write(b"x", None));
         assert_eq!(Poll::Pending, futures::poll!(write.as_mut()));
         drop(peer);
@@ -387,17 +410,17 @@ mod test {
         let (mut writer, peer) = BufferPipe::new();
         drop(peer);
 
-        assert_eq!(Err(Errno::PIPE), writer.write(b"x", None).await);
+        assert_eq!(Err(Errno::PIPE), assert_ready(writer.write(b"x", None)));
     }
 
     #[crate::test]
     async fn peer_close_pipe_drop_preserves_buffered_data() {
         let (mut reader, mut peer) = BufferPipe::new();
-        peer.write(b"data", None).await.unwrap();
+        assert_ready(peer.write(b"data", None)).unwrap();
         drop(peer);
 
         let mut buffer = [0; 4];
-        reader.read(&mut buffer, None).await.unwrap();
+        assert_ready(reader.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"data");
         let mut read = pin!(reader.try_read(&mut buffer, None));
         assert_eq!(Poll::Ready(Ok(0)), futures::poll!(read.as_mut()));
@@ -418,7 +441,7 @@ mod test {
     #[crate::test]
     async fn peer_close_split_read_drop_wakes_writer() {
         let (reader, mut writer) = BufferStream::new().split().await.unwrap();
-        writer.write(&[1; 1024], None).await.unwrap();
+        assert_ready(writer.write(&[1; 1024], None)).unwrap();
         let mut write = pin!(writer.write(b"x", None));
         assert_eq!(Poll::Pending, futures::poll!(write.as_mut()));
 
@@ -439,8 +462,10 @@ mod test {
             let mut second_buffer = [0; 1];
             let mut first = pin!(reader.read(&mut first_buffer, None));
             let mut second = pin!(other_reader.read(&mut second_buffer, None));
-            assert_eq!(Poll::Pending, futures::poll!(first.as_mut()));
-            assert_eq!(Poll::Pending, futures::poll!(second.as_mut()));
+            let first_wakes = Arc::new(WakeCount::default());
+            let second_wakes = Arc::new(WakeCount::default());
+            assert_eq!(Poll::Pending, poll_counted(first.as_mut(), &first_wakes));
+            assert_eq!(Poll::Pending, poll_counted(second.as_mut(), &second_wakes));
 
             if shutdown {
                 writer.shutdown().await.unwrap();
@@ -448,9 +473,10 @@ mod test {
                 writer.close().await.unwrap();
             }
 
-            let closed = Errno::from_raw_os_error(crate::EPIPE);
-            assert_eq!(Poll::Ready(Err(closed)), futures::poll!(first.as_mut()));
-            assert_eq!(Poll::Ready(Err(closed)), futures::poll!(second.as_mut()));
+            assert_eq!(first_wakes.0.load(Ordering::SeqCst), 1);
+            assert_eq!(second_wakes.0.load(Ordering::SeqCst), 1);
+            assert_eq!(assert_ready(first), Err(Errno::PIPE));
+            assert_eq!(assert_ready(second), Err(Errno::PIPE));
         }
     }
 
@@ -458,7 +484,7 @@ mod test {
     async fn buffer_stream_close_rejects_blocked_write() {
         for shutdown in [false, true] {
             let stream = BufferStream::new();
-            stream.write(&[1; 1024], None).await.unwrap();
+            assert_ready(stream.write(&[1; 1024], None)).unwrap();
             let mut write = pin!(stream.write(b"x", None));
             assert_eq!(Poll::Pending, futures::poll!(write.as_mut()));
 
@@ -479,7 +505,7 @@ mod test {
     async fn buffer_stream_close_rejects_blocked_write_after_drain() {
         for shutdown in [false, true] {
             let stream = BufferStream::new();
-            stream.write(&[1; 1024], None).await.unwrap();
+            assert_ready(stream.write(&[1; 1024], None)).unwrap();
             let mut write = pin!(stream.write(b"x", None));
             assert_eq!(Poll::Pending, futures::poll!(write.as_mut()));
 
@@ -490,13 +516,13 @@ mod test {
             }
 
             let mut buffer = [0; 1024];
-            stream.read(&mut buffer, None).await.unwrap();
+            assert_ready(stream.read(&mut buffer, None)).unwrap();
             assert_eq!(buffer, [1; 1024]);
             assert_eq!(
                 Poll::Ready(Err(Errno::from_raw_os_error(crate::EPIPE))),
                 futures::poll!(write.as_mut())
             );
-            assert_eq!(Ok(0), stream.try_read(&mut buffer, None).await);
+            assert_eq!(Ok(0), assert_ready(stream.try_read(&mut buffer, None)));
         }
     }
 
@@ -504,7 +530,7 @@ mod test {
     async fn buffer_stream_closed_try_read_eof_after_drain() {
         for shutdown in [false, true] {
             let stream = BufferStream::new();
-            stream.write(b"x", None).await.unwrap();
+            assert_ready(stream.write(b"x", None)).unwrap();
             if shutdown {
                 stream.shutdown().await.unwrap();
             } else {
@@ -512,10 +538,10 @@ mod test {
             }
 
             let mut buffer = [0; 1];
-            assert_eq!(Ok(1), stream.try_read(&mut buffer, None).await);
+            assert_eq!(Ok(1), assert_ready(stream.try_read(&mut buffer, None)));
             assert_eq!(buffer, [b'x']);
-            assert_eq!(Ok(0), stream.try_read(&mut buffer, None).await);
-            assert_eq!(Ok(0), stream.try_read(&mut buffer, None).await);
+            assert_eq!(Ok(0), assert_ready(stream.try_read(&mut buffer, None)));
+            assert_eq!(Ok(0), assert_ready(stream.try_read(&mut buffer, None)));
         }
     }
 
@@ -530,33 +556,29 @@ mod test {
             }
 
             let mut buffer = [0; 1];
-            assert_eq!(Ok(0), stream.try_read(&mut buffer, None).await);
-            assert_eq!(Ok(0), stream.try_read(&mut buffer, None).await);
+            assert_eq!(Ok(0), assert_ready(stream.try_read(&mut buffer, None)));
+            assert_eq!(Ok(0), assert_ready(stream.try_read(&mut buffer, None)));
         }
     }
 
     #[crate::test]
     async fn buffer_stream_test_write_larger_than_internal_buffer() {
-        let mut data = Vec::new();
-        let stream = Rc::new(BufferStream::new());
-
-        let task = {
-            let stream = stream.clone();
-            operations::spawn_task(async move {
-                loop {
-                    let mut buffer = [0; 1024];
-                    if stream.read(&mut buffer, None).await.is_err() {
-                        return data;
-                    }
-                    data.extend_from_slice(&buffer);
-                }
-            })
-        };
-
-        stream.write(&[42u8; 4096], None).await.unwrap();
+        let stream = BufferStream::new();
+        let data = [[1; 1024], [2; 1024], [3; 1024], [4; 1024]];
+        let mut write = pin!(stream.write(data.as_flattened(), None));
+        let wakes = Arc::new(WakeCount::default());
+        let mut buffer = [0; 1024];
+        for chunk in &data[..3] {
+            assert_eq!(poll_counted(write.as_mut(), &wakes), Poll::Pending);
+            assert_ready(stream.read(&mut buffer, None)).unwrap();
+            assert_eq!(&buffer, chunk);
+            assert_eq!(wakes.0.swap(0, Ordering::SeqCst), 1);
+        }
+        assert_ready(write).unwrap();
         stream.shutdown().await.unwrap();
-        let data = task.await.unwrap();
-        assert_eq!(&[42u8; 4096], &data[0..]);
+        assert_ready(stream.read(&mut buffer, None)).unwrap();
+        assert_eq!(buffer, data[3]);
+        assert_eq!(assert_ready(stream.read(&mut [0], None)), Err(Errno::PIPE));
     }
 
     #[crate::test]
@@ -564,11 +586,11 @@ mod test {
         let stream = BufferStream::new();
         // Fill the stream completely.
         let data = [7u8; 1024];
-        stream.write(&data, None).await.unwrap();
+        assert_ready(stream.write(&data, None)).unwrap();
 
         // Read back all data.
         let mut read_buf = [0u8; 1024];
-        stream.read(&mut read_buf, None).await.unwrap();
+        assert_ready(stream.read(&mut read_buf, None)).unwrap();
         assert_eq!(data, read_buf);
     }
 
@@ -576,19 +598,19 @@ mod test {
     async fn buffer_stream_interleaved_read_write_test() {
         let stream = BufferStream::new();
         // Write part of the data.
-        stream.write(b"abc", None).await.unwrap();
+        assert_ready(stream.write(b"abc", None)).unwrap();
         // Perform a partial read.
         let mut buf = [0u8; 2];
-        let amount = stream.try_read(&mut buf, None).await.unwrap();
+        let amount = assert_ready(stream.try_read(&mut buf, None)).unwrap();
         assert_eq!(amount, 2);
         assert_eq!(&buf, b"ab");
 
         // Now write additional data.
-        stream.write(b"defgh", None).await.unwrap();
+        assert_ready(stream.write(b"defgh", None)).unwrap();
 
         // Read the remaining data.
         let mut buf2 = [0u8; 6];
-        stream.read(&mut buf2, None).await.unwrap();
+        assert_ready(stream.read(&mut buf2, None)).unwrap();
         // Expected concatenation: "cdefgh"
         assert_eq!(&buf2, b"cdefgh");
     }
@@ -596,22 +618,22 @@ mod test {
     #[crate::test]
     async fn buffer_stream_close_and_error_test() {
         let stream = BufferStream::new();
-        stream.write(b"data", None).await.unwrap();
+        assert_ready(stream.write(b"data", None)).unwrap();
 
         // Shut down the stream.
         stream.shutdown().await.unwrap();
 
         // Further writes must fail.
-        let res2 = stream.write(b"more", None).await;
+        let res2 = assert_ready(stream.write(b"more", None));
         assert!(res2.is_err());
 
         let mut buf = [0u8; 4];
-        stream.read(&mut buf, None).await.unwrap();
+        assert_ready(stream.read(&mut buf, None)).unwrap();
         assert_eq!(&buf, b"data");
 
-        let res = stream.read(&mut buf, None).await;
+        let res = assert_ready(stream.read(&mut buf, None));
         assert!(res.is_err());
-        let res3 = stream.try_read(&mut buf, None).await;
+        let res3 = assert_ready(stream.try_read(&mut buf, None));
         assert_eq!(Ok(0), res3);
     }
 
@@ -622,12 +644,12 @@ mod test {
         // Write several small chunks.
         let data: [&'static [u8]; 4] = [b"hello", b" ", b"world", b"!"];
         for chunk in data {
-            stream.write(chunk, None).await.unwrap();
+            assert_ready(stream.write(chunk, None)).unwrap();
         }
 
         // Read back the entire message.
         let mut result = vec![0u8; 12];
-        stream.read(&mut result, None).await.unwrap();
+        assert_ready(stream.read(&mut result, None)).unwrap();
         assert_eq!(&result, b"hello world!");
     }
 
@@ -639,12 +661,12 @@ mod test {
         async fn expect(stream: &mut BufferStream, buffer: &[u8]) {
             let mut result_buffer = [0; 8192];
             let result_buffer = &mut result_buffer[0..buffer.len()];
-            stream.read(result_buffer, None).await.unwrap();
+            assert_ready(stream.read(result_buffer, None)).unwrap();
             assert_eq!(buffer, result_buffer);
         }
 
         async fn write_read(stream: &mut BufferStream, buffer: &[u8]) {
-            stream.write(buffer, None).await.unwrap();
+            assert_ready(stream.write(buffer, None)).unwrap();
             expect(stream, buffer).await;
         }
 
@@ -656,29 +678,29 @@ mod test {
         write_read(&mut buffer_stream, &[5; 1024]).await;
 
         // 2. try_read returns some data when the buffer has some
-        buffer_stream.write(b"hello", None).await.unwrap();
-        let amount = buffer_stream.try_read(&mut buffer1, None).await.unwrap();
+        assert_ready(buffer_stream.write(b"hello", None)).unwrap();
+        let amount = assert_ready(buffer_stream.try_read(&mut buffer1, None)).unwrap();
         assert_eq!(amount, 5);
         assert_eq!(&buffer1[0..5], b"hello");
 
         // 3. try_read returns a short read when the buffer has partly wrapped
-        buffer_stream.write(b"world", None).await.unwrap();
-        let amount = buffer_stream.try_read(&mut buffer1, None).await.unwrap();
+        assert_ready(buffer_stream.write(b"world", None)).unwrap();
+        let amount = assert_ready(buffer_stream.try_read(&mut buffer1, None)).unwrap();
         assert_eq!(amount, 5);
         assert_eq!(&buffer1[0..5], b"world");
 
         // 4. read does not return until all the data has been read (need to cover partly wrapped case too)
-        buffer_stream.write(b"hello", None).await.unwrap();
-        buffer_stream.write(b"world", None).await.unwrap();
+        assert_ready(buffer_stream.write(b"hello", None)).unwrap();
+        assert_ready(buffer_stream.write(b"world", None)).unwrap();
         let mut buffer = [0; 10];
-        buffer_stream.read(&mut buffer, None).await.unwrap();
+        assert_ready(buffer_stream.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"helloworld");
 
         // 5. read and write to a closed stream return an error
         buffer_stream.shutdown().await.unwrap();
-        let result = buffer_stream.read(&mut buffer, None).await;
+        let result = assert_ready(buffer_stream.read(&mut buffer, None));
         assert!(result.is_err());
-        let result = buffer_stream.write(b"test", None).await;
+        let result = assert_ready(buffer_stream.write(b"test", None));
         assert!(result.is_err());
 
         async fn shutdown_and_close(mut write_stream: impl AsyncStreamWrite) {
@@ -695,10 +717,10 @@ mod test {
         let (mut read_stream, mut write_stream) = buffer_stream.split().await.unwrap();
 
         // Test basic write to write stream and read from read stream
-        write_stream.write(b"hello world", None).await.unwrap();
+        assert_ready(write_stream.write(b"hello world", None)).unwrap();
 
         let mut buffer = [0u8; 11];
-        read_stream.read(&mut buffer, None).await.unwrap();
+        assert_ready(read_stream.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"hello world");
     }
 
@@ -708,17 +730,17 @@ mod test {
         let (mut read_stream, mut write_stream) = buffer_stream.split().await.unwrap();
 
         // Write data to write stream
-        write_stream.write(b"test data", None).await.unwrap();
+        assert_ready(write_stream.write(b"test data", None)).unwrap();
 
         // Test try_read on read stream
         let mut buffer = [0u8; 5];
-        let amount = read_stream.try_read(&mut buffer, None).await.unwrap();
+        let amount = assert_ready(read_stream.try_read(&mut buffer, None)).unwrap();
         assert_eq!(amount, 5);
         assert_eq!(&buffer, b"test ");
 
         // Read remaining data
         let mut remaining = [0u8; 4];
-        let remaining_amount = read_stream.try_read(&mut remaining, None).await.unwrap();
+        let remaining_amount = assert_ready(read_stream.try_read(&mut remaining, None)).unwrap();
         assert_eq!(remaining_amount, 4);
         assert_eq!(&remaining, b"data");
     }
@@ -729,9 +751,9 @@ mod test {
         let (mut read_stream, mut write_stream) = buffer_stream.split().await.unwrap();
 
         // Test reading exact amount
-        write_stream.write(b"exact", None).await.unwrap();
+        assert_ready(write_stream.write(b"exact", None)).unwrap();
         let mut buffer = [0u8; 5];
-        read_stream.read(&mut buffer, None).await.unwrap();
+        assert_ready(read_stream.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"exact");
 
         // Test reading with concurrent writes
@@ -745,10 +767,12 @@ mod test {
         };
 
         let mut large_buffer = [0u8; 10];
-        read_stream.read(&mut large_buffer, None).await.unwrap();
+        expect_progress(read_stream.read(&mut large_buffer, None))
+            .await
+            .unwrap();
         assert_eq!(&large_buffer, b"part1part2");
 
-        write_task.await.unwrap();
+        expect_progress(write_task).await.unwrap();
     }
 
     #[crate::test]
@@ -761,13 +785,17 @@ mod test {
             crate::operations::spawn_task(async move {
                 // Read back small and medium text
                 let mut buffer1 = [0u8; 24];
-                read_stream.read(&mut buffer1, None).await.unwrap();
+                expect_progress(read_stream.read(&mut buffer1, None))
+                    .await
+                    .unwrap();
 
                 // Read back large data in chunks
                 let mut large_buffer = Vec::new();
                 let mut temp_buffer = [0u8; 1024];
                 for _ in 0..2 {
-                    read_stream.read(&mut temp_buffer, None).await.unwrap();
+                    expect_progress(read_stream.read(&mut temp_buffer, None))
+                        .await
+                        .unwrap();
                     large_buffer.extend_from_slice(&temp_buffer);
                 }
                 (buffer1, large_buffer)
@@ -775,17 +803,16 @@ mod test {
         };
 
         // Test writing various sizes
-        write_stream.write(b"small", None).await.unwrap();
-        write_stream
-            .write(b" medium sized text ", None)
-            .await
-            .unwrap();
+        assert_ready(write_stream.write(b"small", None)).unwrap();
+        assert_ready(write_stream.write(b" medium sized text ", None)).unwrap();
 
         // Test writing large data that exceeds internal buffer
         let large_data = [42u8; 2048];
-        write_stream.write(&large_data, None).await.unwrap();
+        expect_progress(write_stream.write(&large_data, None))
+            .await
+            .unwrap();
 
-        let (buffer1, buffer2) = read_task.await.unwrap();
+        let (buffer1, buffer2) = expect_progress(read_task).await.unwrap();
         assert_eq!(&buffer1, b"small medium sized text ");
         assert_eq!(&buffer2, &large_data);
     }
@@ -796,23 +823,23 @@ mod test {
         let (mut read_stream, mut write_stream) = buffer_stream.split().await.unwrap();
 
         // Write some data before shutdown
-        write_stream.write(b"before shutdown", None).await.unwrap();
+        assert_ready(write_stream.write(b"before shutdown", None)).unwrap();
 
         // Shutdown write stream
         write_stream.shutdown().await.unwrap();
 
         // Should be able to read existing data
         let mut buffer = [0u8; 15];
-        read_stream.read(&mut buffer, None).await.unwrap();
+        assert_ready(read_stream.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"before shutdown");
 
         // Writing after shutdown should fail
-        let result = write_stream.write(b"after shutdown", None).await;
+        let result = assert_ready(write_stream.write(b"after shutdown", None));
         assert!(result.is_err());
 
         // Reading after shutdown when no data is available should fail
         let mut empty_buffer = [0u8; 1];
-        let result = read_stream.read(&mut empty_buffer, None).await;
+        let result = assert_ready(read_stream.read(&mut empty_buffer, None));
         assert!(result.is_err());
     }
 
@@ -822,23 +849,23 @@ mod test {
         let (mut read_stream, mut write_stream) = buffer_stream.split().await.unwrap();
 
         // Write some data before close
-        write_stream.write(b"before close", None).await.unwrap();
+        assert_ready(write_stream.write(b"before close", None)).unwrap();
 
         // Close write stream
         write_stream.close().await.unwrap();
 
         // Should be able to read existing data
         let mut buffer = [0u8; 12];
-        read_stream.read(&mut buffer, None).await.unwrap();
+        assert_ready(read_stream.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"before close");
 
         // Writing after close should fail
-        let result = write_stream.write(b"after close", None).await;
+        let result = assert_ready(write_stream.write(b"after close", None));
         assert!(result.is_err());
 
         // Reading after close when no data is available should fail
         let mut empty_buffer = [0u8; 1];
-        let result = read_stream.read(&mut empty_buffer, None).await;
+        let result = assert_ready(read_stream.read(&mut empty_buffer, None));
         assert!(result.is_err());
     }
 
@@ -855,7 +882,9 @@ mod test {
 
                 // Read three chunks
                 for _ in 0..3 {
-                    read_stream.read(&mut buffer, None).await.unwrap();
+                    expect_progress(read_stream.read(&mut buffer, None))
+                        .await
+                        .unwrap();
                     result.extend_from_slice(&buffer);
                 }
                 result
@@ -872,8 +901,8 @@ mod test {
             })
         };
 
-        let read_result = read_task.await.unwrap();
-        write_task.await.unwrap();
+        let read_result = expect_progress(read_task).await.unwrap();
+        expect_progress(write_task).await.unwrap();
 
         assert_eq!(&read_result, b"chunk1____chunk2____chunk3____");
     }
@@ -884,22 +913,22 @@ mod test {
         let (mut read_stream, mut write_stream) = buffer_stream.split().await.unwrap();
 
         // Write data in chunks
-        write_stream.write(b"abcdefgh", None).await.unwrap();
+        assert_ready(write_stream.write(b"abcdefgh", None)).unwrap();
 
         // Read partial data with try_read
         let mut buffer1 = [0u8; 3];
-        let amount1 = read_stream.try_read(&mut buffer1, None).await.unwrap();
+        let amount1 = assert_ready(read_stream.try_read(&mut buffer1, None)).unwrap();
         assert_eq!(amount1, 3);
         assert_eq!(&buffer1, b"abc");
 
         let mut buffer2 = [0u8; 2];
-        let amount2 = read_stream.try_read(&mut buffer2, None).await.unwrap();
+        let amount2 = assert_ready(read_stream.try_read(&mut buffer2, None)).unwrap();
         assert_eq!(amount2, 2);
         assert_eq!(&buffer2, b"de");
 
         // Read remaining with exact read
         let mut buffer3 = [0u8; 3];
-        read_stream.read(&mut buffer3, None).await.unwrap();
+        assert_ready(read_stream.read(&mut buffer3, None)).unwrap();
         assert_eq!(&buffer3, b"fgh");
     }
 
@@ -909,20 +938,20 @@ mod test {
         let (mut read_stream, mut write_stream) = pipe1.split().await.unwrap();
 
         // Write data using the write stream from split
-        write_stream.write(b"pipe data", None).await.unwrap();
+        assert_ready(write_stream.write(b"pipe data", None)).unwrap();
 
         // The other pipe should be able to read this data
         let mut buffer = [0u8; 9];
         let (mut other_read, mut other_write) = pipe2.split().await.unwrap();
-        other_read.read(&mut buffer, None).await.unwrap();
+        assert_ready(other_read.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"pipe data");
 
         // Write from the other direction
-        other_write.write(b"reverse", None).await.unwrap();
+        assert_ready(other_write.write(b"reverse", None)).unwrap();
 
         // Read from the original read stream
         let mut reverse_buffer = [0u8; 7];
-        read_stream.read(&mut reverse_buffer, None).await.unwrap();
+        assert_ready(read_stream.read(&mut reverse_buffer, None)).unwrap();
         assert_eq!(&reverse_buffer, b"reverse");
     }
 
@@ -931,17 +960,17 @@ mod test {
         let (mut pipe1, mut pipe2) = BufferPipe::new();
 
         // Write data to pipe2
-        pipe2.write(b"test data for try_read", None).await.unwrap();
+        assert_ready(pipe2.write(b"test data for try_read", None)).unwrap();
 
         // Use try_read on pipe1 to read partial data
         let mut buffer1 = [0u8; 4];
-        let amount1 = pipe1.try_read(&mut buffer1, None).await.unwrap();
+        let amount1 = assert_ready(pipe1.try_read(&mut buffer1, None)).unwrap();
         assert_eq!(amount1, 4);
         assert_eq!(&buffer1, b"test");
 
         // Read remaining data with another try_read
         let mut buffer2 = [0u8; 18];
-        let amount2 = pipe1.try_read(&mut buffer2, None).await.unwrap();
+        let amount2 = assert_ready(pipe1.try_read(&mut buffer2, None)).unwrap();
         assert_eq!(amount2, 18);
         assert_eq!(&buffer2, b" data for try_read");
     }
@@ -951,9 +980,9 @@ mod test {
         let (mut pipe1, mut pipe2) = BufferPipe::new();
 
         // Test reading exact amount
-        pipe2.write(b"exact", None).await.unwrap();
+        assert_ready(pipe2.write(b"exact", None)).unwrap();
         let mut buffer = [0u8; 5];
-        pipe1.read(&mut buffer, None).await.unwrap();
+        assert_ready(pipe1.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"exact");
 
         // Test reading with concurrent writes
@@ -967,10 +996,12 @@ mod test {
         };
 
         let mut large_buffer = [0u8; 10];
-        pipe1.read(&mut large_buffer, None).await.unwrap();
+        expect_progress(pipe1.read(&mut large_buffer, None))
+            .await
+            .unwrap();
         assert_eq!(&large_buffer, b"helloworld");
 
-        write_task.await.unwrap();
+        expect_progress(write_task).await.unwrap();
     }
 
     #[crate::test]
@@ -978,8 +1009,8 @@ mod test {
         let (mut pipe1, pipe2) = BufferPipe::new();
 
         // Test writing various sizes
-        pipe1.write(b"small", None).await.unwrap();
-        pipe1.write(b" medium sized text ", None).await.unwrap();
+        assert_ready(pipe1.write(b"small", None)).unwrap();
+        assert_ready(pipe1.write(b" medium sized text ", None)).unwrap();
 
         // Test writing large data that exceeds internal buffer
         let large_data = [42u8; 2048];
@@ -989,22 +1020,28 @@ mod test {
             crate::operations::spawn_task(async move {
                 // Read back small and medium text
                 let mut buffer1 = [0u8; 24];
-                pipe2.read(&mut buffer1, None).await.unwrap();
+                expect_progress(pipe2.read(&mut buffer1, None))
+                    .await
+                    .unwrap();
 
                 // Read back large data in chunks
                 let mut large_buffer = Vec::new();
                 let mut temp_buffer = [0u8; 1024];
                 for _ in 0..2 {
-                    pipe2.read(&mut temp_buffer, None).await.unwrap();
+                    expect_progress(pipe2.read(&mut temp_buffer, None))
+                        .await
+                        .unwrap();
                     large_buffer.extend_from_slice(&temp_buffer);
                 }
                 (buffer1, large_buffer)
             })
         };
 
-        pipe1.write(&large_data, None).await.unwrap();
+        expect_progress(pipe1.write(&large_data, None))
+            .await
+            .unwrap();
 
-        let (buffer1, buffer2) = read_task.await.unwrap();
+        let (buffer1, buffer2) = expect_progress(read_task).await.unwrap();
         assert_eq!(&buffer1, b"small medium sized text ");
         assert_eq!(&buffer2, &large_data);
     }
@@ -1014,23 +1051,23 @@ mod test {
         let (mut pipe1, mut pipe2) = BufferPipe::new();
 
         // Write some data before shutdown
-        pipe1.write(b"before shutdown", None).await.unwrap();
+        assert_ready(pipe1.write(b"before shutdown", None)).unwrap();
 
         // Shutdown pipe1
         pipe1.shutdown().await.unwrap();
 
         // Should be able to read existing data from pipe2
         let mut buffer = [0u8; 15];
-        pipe2.read(&mut buffer, None).await.unwrap();
+        assert_ready(pipe2.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"before shutdown");
 
         // Writing after shutdown should fail
-        let result = pipe1.write(b"after shutdown", None).await;
+        let result = assert_ready(pipe1.write(b"after shutdown", None));
         assert!(result.is_err());
 
         // Reading after shutdown when no data is available should fail
         let mut empty_buffer = [0u8; 1];
-        let result = pipe2.read(&mut empty_buffer, None).await;
+        let result = assert_ready(pipe2.read(&mut empty_buffer, None));
         assert!(result.is_err());
     }
 
@@ -1039,23 +1076,23 @@ mod test {
         let (mut pipe1, mut pipe2) = BufferPipe::new();
 
         // Write some data before close
-        pipe1.write(b"before close", None).await.unwrap();
+        assert_ready(pipe1.write(b"before close", None)).unwrap();
 
         // Close pipe1
         pipe1.close().await.unwrap();
 
         // Should be able to read existing data from pipe2
         let mut buffer = [0u8; 12];
-        pipe2.read(&mut buffer, None).await.unwrap();
+        assert_ready(pipe2.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"before close");
 
         // Writing after close should fail
-        let result = pipe1.write(b"after close", None).await;
+        let result = assert_ready(pipe1.write(b"after close", None));
         assert!(result.is_err());
 
         // Reading after close when no data is available should fail
         let mut empty_buffer = [0u8; 1];
-        let result = pipe2.read(&mut empty_buffer, None).await;
+        let result = assert_ready(pipe2.read(&mut empty_buffer, None));
         assert!(result.is_err());
     }
 
@@ -1064,68 +1101,77 @@ mod test {
         let stream = BufferStream::default();
 
         // Test that default stream works like a new stream
-        stream.write(b"default test", None).await.unwrap();
+        assert_ready(stream.write(b"default test", None)).unwrap();
 
         let mut buffer = [0u8; 12];
-        stream.read(&mut buffer, None).await.unwrap();
+        assert_ready(stream.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"default test");
     }
 
     #[crate::test]
     async fn buffer_stream_shutdown_test() {
-        let buffer_stream = BufferStream::new();
+        let mut buffer_stream = BufferStream::new();
 
         // Write some data before shutdown
-        buffer_stream.write(b"before shutdown", None).await.unwrap();
+        assert_ready(buffer_stream.write(b"before shutdown", None)).unwrap();
 
         // Shutdown the stream
-        buffer_stream.shutdown().await.unwrap();
+        AsyncStreamWrite::shutdown(&mut buffer_stream)
+            .await
+            .unwrap();
 
         // Should be able to read existing data
         let mut buffer = [0u8; 15];
-        buffer_stream.read(&mut buffer, None).await.unwrap();
+        assert_eq!(
+            assert_ready(AsyncStreamRead::try_read(
+                &mut buffer_stream,
+                &mut buffer,
+                None
+            )),
+            Ok(15)
+        );
         assert_eq!(&buffer, b"before shutdown");
 
         // Writing after shutdown should fail
-        let result = buffer_stream.write(b"after shutdown", None).await;
+        let result = assert_ready(buffer_stream.write(b"after shutdown", None));
         assert!(result.is_err());
 
         // Reading after shutdown when no data is available should fail
         let mut empty_buffer = [0u8; 1];
-        let result = buffer_stream.read(&mut empty_buffer, None).await;
+        let result = assert_ready(buffer_stream.read(&mut empty_buffer, None));
         assert!(result.is_err());
 
         // try_read returns EOF after the buffered data is drained.
-        let result = buffer_stream.try_read(&mut empty_buffer, None).await;
+        let result = assert_ready(buffer_stream.try_read(&mut empty_buffer, None));
         assert_eq!(Ok(0), result);
     }
 
     #[crate::test]
     async fn buffer_stream_close_test() {
-        let buffer_stream = BufferStream::new();
+        let mut buffer_stream = BufferStream::new();
 
         // Write some data before close
-        buffer_stream.write(b"before close", None).await.unwrap();
+        assert_ready(buffer_stream.write(b"before close", None)).unwrap();
 
         // Close the stream
-        buffer_stream.close().await.unwrap();
+        AsyncStreamWrite::close(&mut buffer_stream).await.unwrap();
 
         // Should be able to read existing data
         let mut buffer = [0u8; 12];
-        buffer_stream.read(&mut buffer, None).await.unwrap();
+        assert_ready(buffer_stream.read(&mut buffer, None)).unwrap();
         assert_eq!(&buffer, b"before close");
 
         // Writing after close should fail
-        let result = buffer_stream.write(b"after close", None).await;
+        let result = assert_ready(buffer_stream.write(b"after close", None));
         assert!(result.is_err());
 
         // Reading after close when no data is available should fail
         let mut empty_buffer = [0u8; 1];
-        let result = buffer_stream.read(&mut empty_buffer, None).await;
+        let result = assert_ready(buffer_stream.read(&mut empty_buffer, None));
         assert!(result.is_err());
 
         // try_read returns EOF after the buffered data is drained.
-        let result = buffer_stream.try_read(&mut empty_buffer, None).await;
+        let result = assert_ready(buffer_stream.try_read(&mut empty_buffer, None));
         assert_eq!(Ok(0), result);
     }
 }

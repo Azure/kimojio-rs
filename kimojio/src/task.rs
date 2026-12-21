@@ -4,8 +4,8 @@
 //! suspend and be woken up by I/O. There can be many pending futures per task.
 //!
 use std::{
-    cell::Cell, collections::VecDeque, mem::swap, panic::AssertUnwindSafe, pin::Pin, rc::Rc,
-    thread::ThreadId,
+    cell::Cell, collections::VecDeque, mem::swap, os::fd::AsRawFd, panic::AssertUnwindSafe,
+    pin::Pin, rc::Rc, sync::Arc, thread::ThreadId,
 };
 
 #[cfg(feature = "io_uring_cmd")]
@@ -276,11 +276,23 @@ impl TraceBuffer {
     }
 }
 
-pub struct Ring(IoUring);
+pub struct Ring {
+    inner: IoUring,
+    // Keep an unconfirmed SQE's descriptor valid even after eventfd fallback.
+    wake_destination: Option<Arc<crate::OwnedFd>>,
+    // A racing unrelated completion must still reach normal dispatch.
+    saved_cqe: Option<CQE>,
+}
+
+const SEND_WAKE_TOKEN: u64 = 5;
+
+thread_local! {
+    static WAKE_ISSUER: Cell<bool> = const { Cell::new(false) };
+}
 
 impl Ring {
     pub(crate) fn duplicate_fd(&self) -> Result<crate::OwnedFd, crate::Errno> {
-        rustix::io::fcntl_dupfd_cloexec(&self.0, 0)
+        rustix::io::fcntl_dupfd_cloexec(&self.inner, 0)
     }
 
     pub fn new(iopoll: bool) -> Self {
@@ -294,13 +306,74 @@ impl Ring {
             ring_builder.setup_iopoll();
         }
         let entries = IO_URING_SUBMISSION_ENTRIES as u32;
-        Self(ring_builder.build(entries).unwrap())
+        Self {
+            inner: ring_builder.build(entries).unwrap(),
+            wake_destination: None,
+            saved_cqe: None,
+        }
+    }
+
+    /// Try exactly one non-waiting submission on an already running runtime.
+    /// Without a confirmed sender CQE, the caller must also signal eventfd.
+    pub(crate) fn try_wake_peer(destination: &Arc<crate::OwnedFd>) -> bool {
+        // Never initialize TASK_STATE on an external sender thread.
+        if !WAKE_ISSUER.get() {
+            return false;
+        }
+        TASK_STATE
+            .try_with(|cell| {
+                let Some(mut state) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                let state = &mut *state;
+                state.ring.send_peer_wake(destination, &state.stats)
+            })
+            .unwrap_or(false)
+    }
+
+    fn send_peer_wake(&mut self, destination: &Arc<crate::OwnedFd>, stats: &URingStats) -> bool {
+        // Don't flush a task's batch or reap unrelated I/O to make room.
+        if self.wake_destination.is_some()
+            || !self.inner.submission().is_empty()
+            || !self.inner.completion().is_empty()
+        {
+            return false;
+        }
+        let sqe = rustix_uring::opcode::MsgRingData::new(
+            rustix_uring::types::Fd(destination.as_raw_fd()),
+            0,
+            crate::remote_event::MSG_RING_TOKEN.into(),
+            None,
+        )
+        .build()
+        .user_data(SEND_WAKE_TOKEN);
+        // SAFETY: no pointers; the ring pins the target until the source CQE.
+        #[allow(clippy::useless_conversion)]
+        if unsafe { self.inner.submission().push(&sqe.into()) }.is_err() {
+            return false;
+        }
+        self.wake_destination = Some(destination.clone());
+        stats.increment_in_flight_io(1);
+        if self.inner.submit() != Ok(1) {
+            return false;
+        }
+        match self.inner.completion().next() {
+            Some(cqe) if cqe.user_data().u64_() == SEND_WAKE_TOKEN => {
+                self.wake_destination = None;
+                stats.decrement_in_flight_io(1);
+                cqe.result().is_ok()
+            }
+            other => {
+                self.saved_cqe = other;
+                false
+            }
+        }
     }
 
     /// Blocks if want > 0. want is the number of CQEs to wait for.
     /// Returns the number of SQEs submitted.
     pub fn submit_and_wait(&self, want: usize) -> usize {
-        match self.0.submitter().submit_and_wait(want) {
+        match self.inner.submitter().submit_and_wait(want) {
             Ok(submitted) => submitted,
             Err(e) => match e.raw_os_error() {
                 EAGAIN | EBUSY | EINTR => {
@@ -319,27 +392,33 @@ impl Ring {
     }
 
     pub fn should_enter(&mut self, want: usize) -> bool {
-        if want > 0 || self.0.params().is_setup_iopoll() {
+        if want > 0 || self.inner.params().is_setup_iopoll() {
             return true;
         }
 
-        let submission = self.0.submission();
+        let submission = self.inner.submission();
         !submission.is_empty() || submission.cq_overflow()
     }
 
     pub fn register_probe(&self) -> rustix_uring::Probe {
         let mut probe = rustix_uring::Probe::new();
-        self.0.submitter().register_probe(&mut probe).unwrap();
+        self.inner.submitter().register_probe(&mut probe).unwrap();
         probe
     }
 
     pub fn get_completion_count(&mut self) -> usize {
-        self.0.completion().len()
+        self.inner.completion().len() + usize::from(self.saved_cqe.is_some())
+    }
+
+    pub(crate) fn has_saved_completion(&self) -> bool {
+        self.saved_cqe.is_some()
     }
 
     #[inline(always)]
     pub fn get_next_cqe(&mut self) -> Option<CQE> {
-        self.0.completion().next()
+        self.saved_cqe
+            .take()
+            .or_else(|| self.inner.completion().next())
     }
 
     #[inline(always)]
@@ -347,10 +426,10 @@ impl Ring {
         // SAFETY: the pointers in entry have to live until the CQE is processed.
         // This will be the case as long as RingFuture is called from an "async"
         // method.
-        let result = unsafe { self.0.submission().push_multiple(entries) };
+        let result = unsafe { self.inner.submission().push_multiple(entries) };
         if result.is_err() {
             self.submit_and_wait(0);
-            unsafe { self.0.submission().push_multiple(entries) }.expect("Can not push SQE");
+            unsafe { self.inner.submission().push_multiple(entries) }.expect("Can not push SQE");
         }
     }
 }
@@ -562,6 +641,25 @@ impl TaskState {
     #[inline(always)]
     pub fn get_task_count(&self) -> usize {
         self.task_count
+    }
+
+    /// Only runtime threads with MSG_RING support may issue peer wakes.
+    pub(crate) fn install_wake_issuer(&self) -> impl Drop + use<> {
+        let supported = self
+            .probe
+            .is_supported(rustix_uring::opcode::MsgRingData::CODE);
+        scopeguard::guard(WAKE_ISSUER.replace(supported), |previous| {
+            WAKE_ISSUER.set(previous)
+        })
+    }
+
+    pub(crate) fn complete_peer_send(&mut self, user_data: u64) -> bool {
+        if user_data != SEND_WAKE_TOKEN {
+            return false;
+        }
+        // A send reaped here already used the fallback, irrespective of result.
+        self.ring.wake_destination = None;
+        true
     }
 
     #[inline(always)]
@@ -814,5 +912,45 @@ impl TaskState {
 impl Default for TaskState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_event_failed_enter_pins_destination_until_retry_completes() {
+        let cell = TaskStateCell::new(TaskState::new());
+        let mut state = cell.borrow_mut();
+        if !state
+            .probe
+            .is_supported(rustix_uring::opcode::MsgRingData::CODE)
+        {
+            return;
+        }
+        state.ring.inner = IoUring::builder().setup_r_disabled().build(8).unwrap();
+        let mut target = Ring::new(false);
+        let destination = Arc::new(target.duplicate_fd().unwrap());
+        let pin = Arc::downgrade(&destination);
+        // The SQE is queued but enter cannot submit it until the ring is enabled.
+        let source = &mut *state;
+        assert!(!source.ring.send_peer_wake(&destination, &source.stats));
+        drop(destination);
+        assert!(pin.upgrade().is_some());
+        assert_eq!(state.stats.in_flight_io.get(), 1);
+        state
+            .ring
+            .inner
+            .submitter()
+            .register_enable_rings()
+            .unwrap();
+        let state = crate::runtime::submit_and_complete_io(state, false, false);
+        assert_eq!(state.stats.in_flight_io.get(), 0);
+        assert!(pin.upgrade().is_none());
+        assert_eq!(
+            target.get_next_cqe().unwrap().user_data().u64_(),
+            crate::remote_event::MSG_RING_TOKEN
+        );
     }
 }

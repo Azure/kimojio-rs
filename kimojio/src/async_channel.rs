@@ -3,7 +3,7 @@
 use std::{cell::Cell, collections::VecDeque, rc::Rc, time::Instant};
 
 use crate::{
-    AsyncEvent, ChannelError, MutInPlaceCell,
+    ChannelError, MutInPlaceCell,
     async_event::{WaitFuture, WaitList, WaitSource},
 };
 
@@ -126,7 +126,7 @@ struct ChannelQueue<T> {
 
 struct AsyncChannelUnbounded<T> {
     queue: MutInPlaceCell<ChannelQueue<T>>,
-    has_items: AsyncEvent,
+    receivers: WaitList,
     sender_count: Cell<usize>,
 }
 
@@ -144,14 +144,20 @@ impl<T> AsyncChannelUnbounded<T> {
                 items: VecDeque::with_capacity(capacity),
                 closed: false,
             }),
-            has_items: AsyncEvent::new(),
+            receivers: WaitList::new(),
             sender_count: Cell::new(1),
         }
     }
 
     fn send(&self, message: T) -> std::result::Result<(), T> {
-        self.push_back(message)?;
-        self.has_items.set();
+        self.queue.use_mut(|queue| {
+            if queue.closed {
+                return Err(message);
+            }
+            queue.items.push_back(message);
+            Ok(())
+        })?;
+        self.receivers.wake_all();
         Ok(())
     }
 
@@ -164,44 +170,30 @@ impl<T> AsyncChannelUnbounded<T> {
     }
 
     fn try_recv(&self) -> std::result::Result<Option<T>, ChannelError> {
-        self.pop_front()
+        self.queue.use_mut(|queue| match queue.items.pop_front() {
+            Some(item) => Ok(Some(item)),
+            None if queue.closed => Err(ChannelError::Closed),
+            None => Ok(None),
+        })
     }
 
     async fn recv(&self, deadline: Option<Instant>) -> std::result::Result<T, ChannelError> {
-        loop {
-            if let Some(value) = self.pop_front()? {
-                return Ok(value);
-            }
-
-            self.has_items.wait_with_deadline(deadline).await?;
-        }
+        self.receivers
+            .wait_until_with_deadline(
+                || {
+                    self.queue
+                        .use_mut(|queue| queue.closed || !queue.items.is_empty())
+                },
+                deadline,
+            )
+            .await?;
+        self.queue
+            .use_mut(|queue| queue.items.pop_front().ok_or(ChannelError::Closed))
     }
 
     fn close(&self) {
         self.queue.use_mut(|queue| queue.closed = true);
-        self.has_items.set();
-    }
-
-    fn push_back(&self, message: T) -> std::result::Result<(), T> {
-        self.queue.use_mut(|queue| {
-            if queue.closed {
-                return Err(message);
-            }
-            queue.items.push_back(message);
-            Ok(())
-        })
-    }
-
-    fn pop_front(&self) -> std::result::Result<Option<T>, ChannelError> {
-        self.queue
-            .use_mut(|queue| match (queue.closed, queue.items.pop_front()) {
-                (_, Some(item)) => Ok(Some(item)),
-                (true, _) => Err(ChannelError::Closed),
-                _ => {
-                    self.has_items.reset();
-                    Ok(None)
-                }
-            })
+        self.receivers.wake_all();
     }
 
     fn increment_sender_count(&self) {
@@ -958,6 +950,21 @@ mod test {
 
         // Should return ChannelError::Closed
         assert_eq!(Err(ChannelError::Closed), rx.try_recv());
+    }
+
+    #[crate::test]
+    async fn unbounded_receive_rechecks_queue_after_another_receive_drains_it() {
+        let (tx, rx) = async_channel_unbounded();
+        let wakes = Arc::new(WakeCount::default());
+        let mut recv = pin!(rx.recv());
+        assert_eq!(poll_counted(recv.as_mut(), &wakes), Poll::Pending);
+        tx.send(1).unwrap();
+        assert_eq!(wakes.0.swap(0, Ordering::SeqCst), 1);
+        assert_eq!(rx.try_recv(), Ok(Some(1)));
+        assert_eq!(poll_counted(recv.as_mut(), &wakes), Poll::Pending);
+        tx.close();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(assert_ready(recv), Err(ChannelError::Closed));
     }
 
     #[crate::test]

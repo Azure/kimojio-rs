@@ -2605,27 +2605,25 @@ mod test {
         assert_eq!(TASK_COUNT, count.get());
     }
 
-    #[crate::test]
-    async fn unix_domain_socket_test() {
+    fn unix_listener() -> (crate::OwnedFd, SocketAddrUnix) {
         let listener_socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)
             .expect("Failed to create new UDS");
-        bind(
-            &listener_socket,
-            &SocketAddrUnix::new_abstract_name("unix_domain_socket_test".as_bytes())
-                .expect("Failed to create abstract name"),
-        )
-        .expect("Failed to bind socket");
+        let addr = SocketAddrUnix::new_abstract_name(Uuid::new_v4().as_bytes()).unwrap();
+        bind(&listener_socket, &addr).expect("Failed to bind socket");
         listen(&listener_socket, 1).expect("Failed to listen");
+        (listener_socket, addr)
+    }
+
+    #[crate::test]
+    async fn unix_domain_socket_test() {
+        let (listener_socket, addr) = unix_listener();
 
         let handle = spawn_task(async move {
             let client_socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)
                 .expect("Failed to create client socket");
-            operations::connect_unix(
-                &client_socket,
-                &SocketAddrUnix::new_abstract_name("unix_domain_socket_test".as_bytes()).unwrap(),
-            )
-            .await
-            .unwrap();
+            operations::connect_unix(&client_socket, &addr)
+                .await
+                .unwrap();
 
             let buf = [1u8; 8];
             send(&client_socket, &buf, SendFlags::empty(), None)
@@ -2644,12 +2642,7 @@ mod test {
 
     #[crate::test]
     async fn connect_unix_with_timeout_test() {
-        let listener_socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)
-            .expect("Failed to create new UDS");
-        let addr = SocketAddrUnix::new_abstract_name("connect_unix_with_timeout_test".as_bytes())
-            .expect("Failed to create abstract name");
-        bind(&listener_socket, &addr).expect("Failed to bind socket");
-        listen(&listener_socket, 1).expect("Failed to listen");
+        let (listener_socket, addr) = unix_listener();
 
         let handle = spawn_task(async move {
             let client_socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)
@@ -2774,25 +2767,14 @@ mod test {
 
     #[crate::test]
     async fn recv_timeout_test() {
-        let listener_socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)
-            .expect("Failed to create new UDS");
-        bind(
-            &listener_socket,
-            &SocketAddrUnix::new_abstract_name("recv_timeout_test".as_bytes())
-                .expect("Failed to create abstract name"),
-        )
-        .expect("Failed to bind socket");
-        listen(&listener_socket, 1).expect("Failed to listen");
+        let (listener_socket, addr) = unix_listener();
 
         let handle = spawn_task(async move {
             let client_socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)
                 .expect("Failed to create client socket");
-            operations::connect_unix(
-                &client_socket,
-                &SocketAddrUnix::new_abstract_name("recv_timeout_test".as_bytes()).unwrap(),
-            )
-            .await
-            .unwrap();
+            operations::connect_unix(&client_socket, &addr)
+                .await
+                .unwrap();
             // Return the socket so it stays alive until the caller drops it
             client_socket
         });

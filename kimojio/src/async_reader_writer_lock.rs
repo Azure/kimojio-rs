@@ -185,185 +185,164 @@ impl<T> Drop for ReadRef<'_, T> {
 
 #[cfg(test)]
 mod test {
-    use std::{cell::Cell, collections::HashSet, ops::AsyncFnOnce, rc::Rc};
-
-    use crate::{
-        AsyncEvent, AsyncReaderWriterLock,
-        operations::{self, TaskHandle},
+    use std::{
+        collections::HashSet,
+        pin::pin,
+        rc::Rc,
+        sync::{Arc, atomic::Ordering},
     };
 
-    async fn spawn(
-        lock: &Rc<AsyncReaderWriterLock<i32>>,
-        f: impl AsyncFnOnce(&AsyncReaderWriterLock<i32>) + 'static,
-    ) -> TaskHandle<()> {
-        let lock = lock.clone();
-        let e1 = Rc::new(AsyncEvent::new());
-        let e2 = e1.clone();
-        let handle = operations::spawn_task(async move {
-            e2.set();
-            f(&lock).await;
-        });
-        e1.wait().await.unwrap();
-        handle
-    }
+    use crate::{
+        AsyncEvent, AsyncReaderWriterLock, operations,
+        test_support::{WakeCount, assert_ready, expect_progress, poll_counted},
+    };
 
     #[crate::test]
-    async fn readers_block_writer_test() {
-        let lock = Rc::new(AsyncReaderWriterLock::new(0i32));
-        let reader = lock.lock_read().await.unwrap();
-        let t1 = spawn(&lock, async move |lock| {
-            let mut ptr = lock.lock_write().await.unwrap();
-            *ptr = 5;
-        })
-        .await;
+    async fn last_reader_wakes_writer() {
+        let lock = AsyncReaderWriterLock::new(0);
+        let reader = assert_ready(lock.lock_read()).unwrap();
+        let wakes = Arc::new(WakeCount::default());
+        let mut writer = pin!(lock.lock_write());
+        assert!(poll_counted(writer.as_mut(), &wakes).is_pending());
 
+        let nested = assert_ready(lock.lock_read()).unwrap();
+        assert_eq!(*nested, 0);
+        // Acquiring another read guard can wake the writer without granting it the lock.
+        assert!(poll_counted(writer.as_mut(), &wakes).is_pending());
+        wakes.0.store(0, Ordering::SeqCst);
+        drop(nested);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
         assert_eq!(*reader, 0);
-
-        {
-            //nested reader
-            assert_eq!(*lock.lock_read().await.unwrap(), 0);
-        }
         drop(reader);
-        t1.await.unwrap();
 
-        assert_eq!(*lock.lock_read().await.unwrap(), 5);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        *assert_ready(writer).unwrap() = 5;
+        assert_eq!(*assert_ready(lock.lock_read()).unwrap(), 5);
     }
 
     #[crate::test]
-    async fn writer_blocks_readers_test() {
-        let lock = Rc::new(AsyncReaderWriterLock::new(0i32));
-        let counter = Rc::new(Cell::new(0i32));
-        let writer = lock.lock_write().await.unwrap();
-        let mut tasks = Vec::new();
-        for _ in 0..4 {
-            let counter = counter.clone();
-            tasks.push(
-                spawn(&lock, async move |lock| {
-                    lock.lock_read().await.unwrap();
-                    counter.set(counter.get() + 1);
-                })
-                .await,
-            );
-        }
-
-        assert_eq!(counter.get(), 0);
+    async fn writer_release_wakes_all_readers() {
+        let lock = AsyncReaderWriterLock::new(0);
+        let mut writer = assert_ready(lock.lock_write()).unwrap();
+        let readers = [(); 4].map(|_| {
+            let wakes = Arc::new(WakeCount::default());
+            let mut reader = Box::pin(lock.lock_read());
+            assert!(poll_counted(reader.as_mut(), &wakes).is_pending());
+            (reader, wakes)
+        });
+        *writer = 5;
         drop(writer);
 
-        let expected_len = tasks.len() as i32;
-
-        for task in tasks {
-            task.await.unwrap();
+        for (_, wakes) in &readers {
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
         }
-
-        assert_eq!(counter.get(), expected_len);
+        for (reader, _) in readers {
+            assert_eq!(*assert_ready(reader).unwrap(), 5);
+        }
     }
 
     #[crate::test]
-    async fn writer_blocks_writer_test() {
-        let lock: Rc<AsyncReaderWriterLock<i32>> = Default::default();
-        let mut writer = lock.lock_write().await.unwrap();
+    async fn writer_release_wakes_next_writer() {
+        let lock = AsyncReaderWriterLock::<i32>::default();
+        let mut writer = assert_ready(lock.lock_write()).unwrap();
+        let wakes = Arc::new(WakeCount::default());
+        let mut next = pin!(lock.lock_write());
+        assert!(poll_counted(next.as_mut(), &wakes).is_pending());
         *writer = 4;
-
-        let t1 = spawn(&lock, async move |lock| {
-            let mut ptr = lock.lock_write().await.unwrap();
-            *ptr = 5;
-        })
-        .await;
-
-        assert_eq!(*writer, 4);
-
         drop(writer);
-        t1.await.unwrap();
 
-        assert_eq!(*lock.lock_read().await.unwrap(), 5);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        let mut next = assert_ready(next).unwrap();
+        assert_eq!(*next, 4);
+        *next = 5;
+        drop(next);
+        assert_eq!(*assert_ready(lock.lock_read()).unwrap(), 5);
     }
 
     #[crate::test]
     async fn simple_upgrade() {
-        let lock = Rc::new(AsyncReaderWriterLock::new(0i32));
-        let read = lock.lock_read().await.unwrap();
-        let mut write = read.upgrade().await.unwrap();
+        let lock = AsyncReaderWriterLock::new(0);
+        let read = assert_ready(lock.lock_read()).unwrap();
+        let mut write = assert_ready(read.upgrade()).unwrap();
         *write = 5;
         drop(write);
 
-        assert_eq!(*lock.lock_read().await.unwrap(), 5);
+        assert_eq!(*assert_ready(lock.lock_read()).unwrap(), 5);
     }
 
     #[crate::test]
     async fn drop_unpolled_upgrade() {
         let lock = AsyncReaderWriterLock::new(0);
-        let reader = lock.lock_read().await.unwrap();
+        let reader = assert_ready(lock.lock_read()).unwrap();
 
         drop(reader.upgrade());
 
-        assert_eq!(lock.readers.get(), 0);
-        assert!(lock.write_event.is_set());
-        assert!(lock.lock_write().await.is_ok());
+        assert!(assert_ready(lock.lock_write()).is_ok());
     }
 
     #[crate::test]
     async fn drop_pending_upgrade_preserves_other_reader() {
         let lock = AsyncReaderWriterLock::new(0);
-        let reader = lock.lock_read().await.unwrap();
-        let upgrading = lock.lock_read().await.unwrap();
+        let reader = assert_ready(lock.lock_read()).unwrap();
+        let upgrading = assert_ready(lock.lock_read()).unwrap();
+        let canceled = Arc::new(WakeCount::default());
         {
-            let mut upgrade = std::pin::pin!(upgrading.upgrade());
-            assert!(futures::poll!(upgrade.as_mut()).is_pending());
-            assert_eq!(lock.readers.get(), 1);
+            let mut upgrade = pin!(upgrading.upgrade());
+            assert!(poll_counted(upgrade.as_mut(), &canceled).is_pending());
         }
 
-        assert_eq!(lock.readers.get(), 1);
-        assert!(!lock.write_event.any_waiting());
-        assert!(!lock.write_event.is_set());
-        let mut writer = std::pin::pin!(lock.lock_write());
-        assert!(futures::poll!(writer.as_mut()).is_pending());
+        let wakes = Arc::new(WakeCount::default());
+        let mut writer = pin!(lock.lock_write());
+        assert!(poll_counted(writer.as_mut(), &wakes).is_pending());
         assert_eq!(*reader, 0);
 
         drop(reader);
-        let mut writer = writer.await.unwrap();
-        *writer = 5;
-        drop(writer);
-        assert_eq!(*lock.lock_read().await.unwrap(), 5);
+        assert_eq!(canceled.0.load(Ordering::SeqCst), 0);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        *assert_ready(writer).unwrap() = 5;
+        assert_eq!(*assert_ready(lock.lock_read()).unwrap(), 5);
     }
 
     #[crate::test]
     async fn drop_pending_upgrade_after_last_reader() {
         let lock = AsyncReaderWriterLock::new(0);
-        let reader = lock.lock_read().await.unwrap();
-        let upgrading = lock.lock_read().await.unwrap();
+        let reader = assert_ready(lock.lock_read()).unwrap();
+        let upgrading = assert_ready(lock.lock_read()).unwrap();
+        let wakes = Arc::new(WakeCount::default());
         {
-            let mut upgrade = std::pin::pin!(upgrading.upgrade());
-            assert!(futures::poll!(upgrade.as_mut()).is_pending());
+            let mut upgrade = pin!(upgrading.upgrade());
+            assert!(poll_counted(upgrade.as_mut(), &wakes).is_pending());
             drop(reader);
-            assert_eq!(lock.readers.get(), 0);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
         }
 
-        assert_eq!(lock.readers.get(), 0);
-        assert!(lock.lock_write().await.is_ok());
+        assert!(assert_ready(lock.lock_write()).is_ok());
     }
 
     #[crate::test]
     async fn canceled_upgrade_preserves_other_reader() {
         let lock = AsyncReaderWriterLock::new(0);
-        let reader = lock.lock_read().await.unwrap();
-        let upgrading = lock.lock_read().await.unwrap();
+        let reader = assert_ready(lock.lock_read()).unwrap();
+        let upgrading = assert_ready(lock.lock_read()).unwrap();
         operations::io_scope(async || {
-            let mut upgrade = std::pin::pin!(upgrading.upgrade());
+            let mut upgrade = pin!(upgrading.upgrade());
             assert!(futures::poll!(upgrade.as_mut()).is_pending());
             operations::io_scope_cancel();
-            assert!(matches!(upgrade.await, Err(crate::CanceledError {})));
+            assert!(matches!(
+                assert_ready(upgrade),
+                Err(crate::CanceledError {})
+            ));
         })
         .await;
 
-        assert_eq!(lock.readers.get(), 1);
-        assert!(!lock.write_event.any_waiting());
-        assert!(!lock.write_event.is_set());
-        let mut writer = std::pin::pin!(lock.lock_write());
-        assert!(futures::poll!(writer.as_mut()).is_pending());
+        let wakes = Arc::new(WakeCount::default());
+        let mut writer = pin!(lock.lock_write());
+        assert!(poll_counted(writer.as_mut(), &wakes).is_pending());
         assert_eq!(*reader, 0);
 
         drop(reader);
-        assert!(writer.await.is_ok());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(assert_ready(writer).is_ok());
     }
 
     #[crate::test]
@@ -381,22 +360,22 @@ mod test {
             readies.push(ready.clone());
             let proceed = proceed.clone();
             tasks.push(operations::spawn_task(async move {
-                let reader = lock.lock_read().await.unwrap();
+                let reader = assert_ready(lock.lock_read()).unwrap();
                 ready.set();
-                proceed.wait().await.unwrap();
-                let mut writer = reader.upgrade().await.unwrap();
+                expect_progress(proceed.wait()).await.unwrap();
+                let mut writer = expect_progress(reader.upgrade()).await.unwrap();
                 writer.insert(index);
             }));
         }
 
         for r in readies {
-            r.wait().await.unwrap();
+            expect_progress(r.wait()).await.unwrap();
         }
         proceed.set();
         for task in tasks {
-            task.await.unwrap();
+            expect_progress(task).await.unwrap();
         }
-        let results = lock.lock_read().await.unwrap();
+        let results = assert_ready(lock.lock_read()).unwrap();
         assert_eq!(&*results, &indices);
     }
 }

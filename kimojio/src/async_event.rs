@@ -485,22 +485,7 @@ mod test {
 
     use crate::{AsyncEvent, operations, run_test};
 
-    #[derive(Default)]
-    struct WakeCount(std::sync::atomic::AtomicUsize);
-
-    impl std::task::Wake for WakeCount {
-        fn wake(self: std::sync::Arc<Self>) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    fn poll_counted<F: Future>(
-        future: Pin<&mut F>,
-        count: &std::sync::Arc<WakeCount>,
-    ) -> Poll<F::Output> {
-        let waker = std::task::Waker::from(count.clone());
-        future.poll(&mut Context::from_waker(&waker))
-    }
+    use crate::test_support::{WakeCount, poll_counted};
 
     fn assert_cancel_handoff(first: impl Future, second: impl Future, release: impl FnOnce()) {
         let first_wakes = std::sync::Arc::new(WakeCount::default());

@@ -1,0 +1,3 @@
+[profile.default]
+# A stalled runtime cannot enforce its own timeout.
+slow-timeout = { period = "10s", terminate-after = 3 }

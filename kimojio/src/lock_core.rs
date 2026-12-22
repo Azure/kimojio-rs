@@ -214,6 +214,9 @@ impl<T> Drop for ReadRef<'_, T> {
 }
 
 #[cfg(test)]
+mod schedule_tests;
+
+#[cfg(test)]
 mod test {
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind};

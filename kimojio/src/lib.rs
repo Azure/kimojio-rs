@@ -27,6 +27,7 @@ pub mod configuration;
 mod errors;
 mod handle_table;
 pub mod io_type;
+mod lock_core;
 mod mut_in_place_cell;
 pub mod operations;
 pub mod pipe;

@@ -2,24 +2,16 @@
 // Licensed under the MIT License.
 //! A mutex shared by tasks on one thread. A wake invites a retry, not access.
 
-// Safety invariant: only a guard can access the initialized T in `value`.
-// `try_lock` is the only guard constructor. It changes false to true before
-// returning a guard, with no suspension or callback in between. The lock is
-// !Sync, so another thread cannot race this transition. All async paths retry
-// `try_lock`, even after a wake. Canceling a wait grants no access.
-//
-// The guard is neither Copy nor Clone. Only its destructor clears `locked`,
-// after all borrows of the guard have ended. Forgetting it leaves the lock
-// held. A waiter may reenter during wake, so the destructor must not touch
-// `value` or change ownership again after clearing `locked`.
 use std::{
     borrow::{Borrow, BorrowMut},
-    cell::{Cell, UnsafeCell},
     ops::{Deref, DerefMut},
     time::{Duration, Instant},
 };
 
-use crate::{CanceledError, TimeoutError, async_event::WaitList};
+use crate::{
+    CanceledError, TimeoutError,
+    lock_core::{LockCore, WriteGuard},
+};
 
 /// An async-aware mutex for single-threaded, multi-task environments.
 ///
@@ -27,9 +19,7 @@ use crate::{CanceledError, TimeoutError, async_event::WaitList};
 /// Only one `AsyncLockRef` can be live at any time. Other tasks attempting
 /// to acquire the lock will be suspended until it is released.
 pub struct AsyncLock<T> {
-    value: UnsafeCell<T>,
-    locked: Cell<bool>,
-    waiters: WaitList,
+    core: LockCore<T, ()>,
 }
 
 // Ensure that AsyncLock is always !Send and !Sync
@@ -39,35 +29,23 @@ impl<T> AsyncLock<T> {
     /// Creates a new `AsyncLock` containing the given value.
     pub fn new(value: T) -> Self {
         Self {
-            value: UnsafeCell::new(value),
-            locked: Cell::new(false),
-            waiters: WaitList::new(),
+            core: LockCore::new(value, ()),
         }
     }
 
     /// Attempts to acquire the lock without waiting.
     /// Returns None if the lock is already held by another task.
     pub fn try_lock(&self) -> Option<AsyncLockRef<'_, T>> {
-        if self.locked.replace(true) {
-            return None;
-        }
-        Some(AsyncLockRef { parent: self })
+        self.core.try_write()
     }
 
     /// Attempts to acquire the lock, waiting until the deadline.
     /// Returns an error if the wait is canceled or the deadline expires.
-    pub async fn lock_with_deadline(
+    pub fn lock_with_deadline(
         &self,
         deadline: Option<Instant>,
-    ) -> Result<AsyncLockRef<'_, T>, TimeoutError> {
-        loop {
-            if let Some(guard) = self.try_lock() {
-                return Ok(guard);
-            }
-            self.waiters
-                .wait_until_with_deadline(|| !self.locked.get(), deadline)
-                .await?;
-        }
+    ) -> impl Future<Output = Result<AsyncLockRef<'_, T>, TimeoutError>> {
+        self.core.lock_with_deadline(deadline)
     }
 
     /// Attempts to acquire the lock, waiting for the timeout.
@@ -83,13 +61,8 @@ impl<T> AsyncLock<T> {
     /// Waits for the lock to be unlocked, then marks it locked and returns an
     /// AsyncLockRef that can be used to get mutable and immutable access to the
     /// underlying data.
-    pub async fn lock(&self) -> Result<AsyncLockRef<'_, T>, CanceledError> {
-        loop {
-            if let Some(guard) = self.try_lock() {
-                return Ok(guard);
-            }
-            self.waiters.wait_until(|| !self.locked.get()).await?;
-        }
+    pub fn lock(&self) -> impl Future<Output = Result<AsyncLockRef<'_, T>, CanceledError>> {
+        self.core.lock()
     }
 }
 
@@ -103,38 +76,7 @@ impl<T: Default> Default for AsyncLock<T> {
 ///
 /// When this guard is dropped, the lock is released and other tasks
 /// waiting on the lock may proceed.
-pub struct AsyncLockRef<'a, T> {
-    parent: &'a AsyncLock<T>,
-}
-
-impl<T> Deref for AsyncLockRef<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: `parent` keeps the cell and its initialized, aligned T alive.
-        // The invariant above excludes other guards. The returned reference
-        // borrows `self`, preventing mutable access or release through this guard.
-        unsafe { &*self.parent.value.get() }
-    }
-}
-
-impl<T> DerefMut for AsyncLockRef<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: `parent` keeps the initialized T in place. UnsafeCell::get
-        // points to that T. No other guard can access it, and the exclusive
-        // borrow of this guard prevents a second access or release for the
-        // lifetime of the returned reference.
-        unsafe { &mut *self.parent.value.get() }
-    }
-}
-
-impl<T> Drop for AsyncLockRef<'_, T> {
-    #[inline]
-    fn drop(&mut self) {
-        self.parent.locked.set(false);
-        self.parent.waiters.wake_one();
-    }
-}
+pub type AsyncLockRef<'a, T> = WriteGuard<'a, T, ()>;
 
 impl<T> Borrow<T> for AsyncLockRef<'_, T> {
     fn borrow(&self) -> &T {

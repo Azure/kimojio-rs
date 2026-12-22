@@ -1,26 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//! AsyncLock is an interior mutability struct appropriate for shared access to
-//! data from a single thread but multiple tasks.
-//!
-//! It guarantees that only a single AsyncLockRef will be live in any task at
-//! any given time.
-//!
-//! As a consequence it is safe to borrow from the AsyncLockRef both mutably and
-//! immutably since the borrow lifetime will be bounded by the single
-//! AsyncLockRef lifetime.
-//!
-//! Other tasks that attempt to access the interior data using the lock() method
-//! while the lock is locked will be suspended until the lock is released.
-//!
+//! A mutex shared by tasks on one thread. A wake invites a retry, not access.
+
 use std::{
     borrow::{Borrow, BorrowMut},
-    cell::UnsafeCell,
     ops::{Deref, DerefMut},
     time::{Duration, Instant},
 };
 
-use crate::{AsyncEvent, CanceledError, TimeoutError};
+use crate::{
+    CanceledError, TimeoutError,
+    lock_core::{LockCore, WriteGuard},
+};
 
 /// An async-aware mutex for single-threaded, multi-task environments.
 ///
@@ -28,8 +19,7 @@ use crate::{AsyncEvent, CanceledError, TimeoutError};
 /// Only one `AsyncLockRef` can be live at any time. Other tasks attempting
 /// to acquire the lock will be suspended until it is released.
 pub struct AsyncLock<T> {
-    value: UnsafeCell<T>,
-    unlocked: AsyncEvent,
+    core: LockCore<T, ()>,
 }
 
 // Ensure that AsyncLock is always !Send and !Sync
@@ -38,62 +28,40 @@ static_assertions::const_assert!(impls::impls!(AsyncLock<()>: !Send & !Sync));
 impl<T> AsyncLock<T> {
     /// Creates a new `AsyncLock` containing the given value.
     pub fn new(value: T) -> Self {
-        let unlocked = AsyncEvent::new();
-        unlocked.set();
-
         Self {
-            value: UnsafeCell::new(value),
-            unlocked,
+            core: LockCore::new(value, ()),
         }
     }
 
     /// Attempts to acquire the lock without waiting.
     /// Returns None if the lock is already held by another task.
     pub fn try_lock(&self) -> Option<AsyncLockRef<'_, T>> {
-        if self.unlocked.is_set() {
-            self.unlocked.reset();
-            Some(AsyncLockRef { parent: self })
-        } else {
-            None
-        }
+        self.core.try_write()
     }
 
     /// Attempts to acquire the lock, waiting until the deadline.
-    /// Returns None if the lock is already held by another task or the
-    /// deadline is reached before the lock is acquired.
-    pub async fn lock_with_deadline(
+    /// Returns an error if the wait is canceled or the deadline expires.
+    pub fn lock_with_deadline(
         &self,
         deadline: Option<Instant>,
-    ) -> Result<AsyncLockRef<'_, T>, TimeoutError> {
-        self.unlocked.wait_with_deadline(deadline).await?;
-
-        // Due to single threaded nature of uringruntime, if we get
-        // here then we know either unlocked is set, or deadline
-        // has elapsed.  In either case, try_lock will return the
-        // correct result.
-        self.try_lock().ok_or(TimeoutError::Timeout)
+    ) -> impl Future<Output = Result<AsyncLockRef<'_, T>, TimeoutError>> {
+        self.core.lock_with_deadline(deadline)
     }
 
     /// Attempts to acquire the lock, waiting for the timeout.
-    /// Returns None if the lock is already held by another task or the
-    /// timeout is reached before the lock is acquired.
-    pub async fn lock_with_timeout(
+    /// Returns an error if the wait is canceled or the timeout expires.
+    pub fn lock_with_timeout(
         &self,
         timeout: Option<Duration>,
-    ) -> Result<AsyncLockRef<'_, T>, TimeoutError> {
-        let deadline = timeout.map(|timeout| crate::clock_now() + timeout);
-        self.lock_with_deadline(deadline).await
+    ) -> impl Future<Output = Result<AsyncLockRef<'_, T>, TimeoutError>> {
+        self.core.lock_with_deadline(timeout)
     }
 
     /// Waits for the lock to be unlocked, then marks it locked and returns an
     /// AsyncLockRef that can be used to get mutable and immutable access to the
     /// underlying data.
-    pub async fn lock(&self) -> Result<AsyncLockRef<'_, T>, CanceledError> {
-        while !self.unlocked.is_set() {
-            self.unlocked.wait().await?;
-        }
-        self.unlocked.reset();
-        Ok(AsyncLockRef { parent: self })
+    pub fn lock(&self) -> impl Future<Output = Result<AsyncLockRef<'_, T>, CanceledError>> {
+        self.core.lock()
     }
 }
 
@@ -107,31 +75,7 @@ impl<T: Default> Default for AsyncLock<T> {
 ///
 /// When this guard is dropped, the lock is released and other tasks
 /// waiting on the lock may proceed.
-pub struct AsyncLockRef<'a, T> {
-    parent: &'a AsyncLock<T>,
-}
-
-impl<T> Deref for AsyncLockRef<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: there is only one AsyncLockRef at a time
-        unsafe { &*self.parent.value.get() }
-    }
-}
-
-impl<T> DerefMut for AsyncLockRef<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: there is only one AsyncLockRef at a time
-        unsafe { &mut *self.parent.value.get() }
-    }
-}
-
-impl<T> Drop for AsyncLockRef<'_, T> {
-    fn drop(&mut self) {
-        self.parent.unlocked.set_wake_one();
-    }
-}
+pub type AsyncLockRef<'a, T> = WriteGuard<'a, T, ()>;
 
 impl<T> Borrow<T> for AsyncLockRef<'_, T> {
     fn borrow(&self) -> &T {
@@ -154,6 +98,27 @@ mod test {
         operations::{self, spawn_task},
     };
 
+    #[test]
+    fn lock_aliasing_mutex_reborrows_and_forget() {
+        use crate::test_support::assert_ready;
+        use std::borrow::{Borrow, BorrowMut};
+
+        let lock = AsyncLock::new(1);
+        let mut guard = assert_ready(lock.lock()).unwrap();
+        let value: &mut i32 = guard.borrow_mut();
+        assert!(lock.try_lock().is_none());
+        *value += 1;
+        let shared: &i32 = guard.borrow();
+        assert_eq!((*shared, *guard), (2, 2));
+        drop(guard);
+
+        let mut next = assert_ready(lock.lock_with_deadline(None)).unwrap();
+        *next += 1;
+        assert_eq!(*next, 3);
+        std::mem::forget(next);
+        assert!(lock.try_lock().is_none());
+    }
+
     #[crate::test]
     async fn async_lock_test() {
         let l: Rc<AsyncLock<usize>> = Default::default();
@@ -175,6 +140,38 @@ mod test {
         task.await.unwrap();
 
         assert_eq!(*l.lock().await.unwrap(), 101);
+    }
+
+    #[crate::test]
+    async fn waiter_can_reacquire_during_wake() {
+        use std::{
+            sync::Arc,
+            task::{Context, Wake, Waker},
+        };
+
+        thread_local! {
+            static LOCK: AsyncLock<usize> = AsyncLock::new(0);
+        }
+        struct Reacquire;
+        impl Wake for Reacquire {
+            fn wake(self: Arc<Self>) {
+                LOCK.with(|lock| *lock.try_lock().unwrap() += 1);
+            }
+        }
+
+        LOCK.with(|lock| {
+            let guard = lock.try_lock().unwrap();
+            let mut waiting = std::pin::pin!(lock.lock());
+            let waker = Waker::from(Arc::new(Reacquire));
+            assert!(
+                waiting
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(guard);
+            assert_eq!(*lock.try_lock().unwrap(), 1);
+        });
     }
 
     #[crate::test]

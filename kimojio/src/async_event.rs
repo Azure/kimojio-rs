@@ -36,6 +36,26 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// Resolve relative timeouts once, on the first poll, not when the caller
+/// constructs the future or each time a waiter wakes.
+pub(crate) trait IntoDeadline: Copy {
+    fn into_deadline(self) -> Option<Instant>;
+}
+
+impl IntoDeadline for Option<Instant> {
+    #[inline]
+    fn into_deadline(self) -> Option<Instant> {
+        self
+    }
+}
+
+impl IntoDeadline for Option<Duration> {
+    #[inline]
+    fn into_deadline(self) -> Option<Instant> {
+        self.map(|timeout| crate::clock_now() + timeout)
+    }
+}
+
 /// An event that can be used to suspend tasks until a condition occurs.
 ///
 /// `AsyncEvent` can be set or reset. Tasks can wait until it is set,
@@ -144,10 +164,12 @@ impl AsyncEvent {
     /// # Cancel safety
     ///
     /// This method is cancel safe.
-    pub async fn wait_with_deadline(&self, deadline: Option<Instant>) -> Result<(), TimeoutError> {
+    pub fn wait_with_deadline(
+        &self,
+        deadline: Option<Instant>,
+    ) -> impl Future<Output = Result<(), TimeoutError>> {
         self.waiting_tasks
-            .wait_until_with_deadline(|| self.is_set(), deadline)
-            .await
+            .wait_until_with_deadline(move || self.is_set(), deadline)
     }
 
     /// Wait for the event to be set or return immediately if it is already set.
@@ -158,9 +180,12 @@ impl AsyncEvent {
     /// # Cancel safety
     ///
     /// This method is cancel safe.
-    pub async fn wait_with_timeout(&self, timeout: Option<Duration>) -> Result<(), TimeoutError> {
-        let deadline = timeout.map(|timeout| crate::clock_now() + timeout);
-        self.wait_with_deadline(deadline).await
+    pub fn wait_with_timeout(
+        &self,
+        timeout: Option<Duration>,
+    ) -> impl Future<Output = Result<(), TimeoutError>> {
+        self.waiting_tasks
+            .wait_until_with_deadline(move || self.is_set(), timeout)
     }
 
     /// Wait for the event to be reset. If it is already reset, then this returns
@@ -306,17 +331,20 @@ impl WaitList {
 
     pub(crate) async fn wait_until_with_deadline(
         &self,
-        ready: impl Fn() -> bool,
-        deadline: Option<Instant>,
+        ready: impl Fn() -> bool + Copy,
+        deadline: impl IntoDeadline,
     ) -> Result<(), TimeoutError> {
-        let Some(deadline) = deadline else {
+        if ready() {
+            return Ok(());
+        }
+        let Some(deadline) = deadline.into_deadline() else {
             return Ok(self.wait_until(ready).await?);
         };
         let condition = &Condition {
             waiters: self,
             ready,
         };
-        while !condition.is_complete() {
+        loop {
             let remaining = deadline.saturating_duration_since(crate::clock_now());
             if remaining.is_zero() {
                 return Err(TimeoutError::Timeout);
@@ -329,8 +357,10 @@ impl WaitList {
                     return Err(TimeoutError::Canceled);
                 }
             }
+            if condition.is_complete() {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     /// Returns whether any tasks are registered on this list.

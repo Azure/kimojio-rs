@@ -17,6 +17,33 @@ use futures::future::FusedFuture;
 use kimojio::TimeoutError;
 use kimojio::operations;
 
+#[kimojio::test]
+async fn relative_waits_start_on_first_poll_and_do_not_restart_on_wake() {
+    operations::virtual_clock_enable(true);
+    let event = kimojio::AsyncEvent::new();
+    let lock = kimojio::AsyncLock::new(());
+    let guard = lock.try_lock().unwrap();
+    let timeout = Duration::from_secs(10);
+    let mut wait = pin!(event.wait_with_timeout(Some(timeout)));
+    let mut acquire = pin!(lock.lock_with_timeout(Some(timeout)));
+
+    operations::virtual_clock_advance(timeout);
+    assert!(futures::poll!(wait.as_mut()).is_pending());
+    assert!(futures::poll!(acquire.as_mut()).is_pending());
+
+    operations::virtual_clock_advance(timeout / 2);
+    event.set();
+    event.reset();
+    drop(guard);
+    let _guard = lock.try_lock().unwrap();
+    assert!(futures::poll!(wait.as_mut()).is_pending());
+    assert!(futures::poll!(acquire.as_mut()).is_pending());
+
+    assert_eq!(operations::virtual_clock_advance(timeout / 2), 2);
+    assert!(matches!(wait.await, Err(TimeoutError::Timeout)));
+    assert!(matches!(acquire.await, Err(TimeoutError::Timeout)));
+}
+
 // ── P2: sleep_until with virtual time ────────────────────────────────
 
 #[kimojio::test]

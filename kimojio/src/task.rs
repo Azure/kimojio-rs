@@ -813,9 +813,11 @@ impl TaskState {
                 .spare_wakes
                 .pop_if(|wake| wake.index() == task_index)
                 .unwrap_or_else(|| {
-                    let events = self.remote_events.get_or_insert_with(|| {
-                        crate::remote_event::RemoteEvents::for_ring(&self.ring)
-                    });
+                    let events = crate::remote_event::RemoteEvents::get_or_init(
+                        &mut self.remote_events,
+                        &self.ring,
+                    )
+                    .expect("cannot create task wakeup descriptor");
                     LocalWake::new(task_index, self.thread_id, &events.wake)
                 });
             Task::new(future, wake, task_state_ptr, activity_id, tenant_id)

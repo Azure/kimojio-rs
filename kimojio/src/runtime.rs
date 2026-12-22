@@ -606,7 +606,7 @@ mod test {
         operations::virtual_clock_enable(true);
         operations::virtual_clock_set_idle_advance(|_, _| Some(Duration::from_secs(1)));
         let start = operations::virtual_clock_now();
-        let (tx, mut rx) = operations::remote_event();
+        let (tx, mut rx) = operations::remote_event().unwrap();
         drop(operations::spawn_task(async move { tx.notify().unwrap() }));
         rx.wait().await.unwrap();
         assert_eq!(operations::virtual_clock_now(), start);
@@ -615,7 +615,7 @@ mod test {
 
     #[crate::test]
     async fn completion_observer_does_not_retain_a_detached_result() {
-        let (sender, mut receiver) = operations::remote_event();
+        let (sender, mut receiver) = operations::remote_event().unwrap();
         let task = operations::spawn_task(async move { sender });
         let observer = task.wait();
         drop(task);
@@ -634,7 +634,7 @@ mod test {
         for detach_first in [true, false] {
             let saved = Rc::new(Cell::new(None));
             let slot = saved.clone();
-            let (tx, mut rx) = operations::remote_event();
+            let (tx, mut rx) = operations::remote_event().unwrap();
             let task = operations::spawn_task(async move {
                 std::future::poll_fn(|cx| {
                     slot.set(Some(cx.waker().clone()));
@@ -974,7 +974,7 @@ mod test {
     async fn remote_wake_during_idle_callback_precedes_advance() {
         operations::virtual_clock_enable(true);
         let start = operations::virtual_clock_now();
-        let (tx, mut rx) = operations::remote_event();
+        let (tx, mut rx) = operations::remote_event().unwrap();
         operations::virtual_clock_set_idle_advance(move |_, _| {
             operations::virtual_clock_clear_idle_advance();
             tx.notify().unwrap();

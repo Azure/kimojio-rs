@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::{AsyncEvent, AsyncLock, AsyncStreamRead, AsyncStreamWrite, Errno, SplittableStream};
+use crate::{
+    AsyncStreamRead, AsyncStreamWrite, Errno, MutInPlaceCell, SplittableStream,
+    async_event::WaitList,
+};
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 /// A simple in-memory pipe implementation for testing purposes.
@@ -102,9 +105,9 @@ struct BufferStreamState {
 /// `try_read` returns zero. An exact `read` returns an error if it cannot fill
 /// the requested buffer.
 pub struct BufferStream {
-    state: AsyncLock<BufferStreamState>,
-    read_ready: AsyncEvent,
-    write_ready: AsyncEvent,
+    state: MutInPlaceCell<BufferStreamState>,
+    readers: WaitList,
+    writers: WaitList,
     closed: Cell<bool>,
     reader_count: Cell<usize>,
     writer_count: Cell<usize>,
@@ -113,55 +116,40 @@ pub struct BufferStream {
 impl BufferStream {
     /// Creates a new empty buffer stream.
     pub fn new() -> Self {
-        let write_ready = AsyncEvent::new();
-        write_ready.set();
         Self {
-            state: AsyncLock::new(BufferStreamState {
+            state: MutInPlaceCell::new(BufferStreamState {
                 buffer: [0; 1024],
                 head: 0,
                 amount: 0,
             }),
-            read_ready: AsyncEvent::new(),
-            write_ready,
+            readers: WaitList::new(),
+            writers: WaitList::new(),
             closed: Cell::new(false),
             reader_count: Cell::new(0),
             writer_count: Cell::new(0),
         }
     }
 
-    fn update_readiness(&self, state: &BufferStreamState) {
-        let read_ready = self.closed.get() || state.amount > 0;
-        let write_ready = self.closed.get() || state.amount < state.buffer.len();
-
-        if read_ready {
-            self.read_ready.set();
-        } else {
-            self.read_ready.reset();
-        }
-
-        if write_ready {
-            self.write_ready.set();
-        } else {
-            self.write_ready.reset();
-        }
-    }
-
     async fn try_read(&self, buffer: &mut [u8], deadline: Option<Instant>) -> Result<usize, Errno> {
-        self.read_ready.wait_with_deadline(deadline).await?;
-
-        let mut state = self.state.lock_with_deadline(deadline).await?;
-
-        let end = std::cmp::min(state.head + state.amount, state.buffer.len());
-        let amount = std::cmp::min(end - state.head, buffer.len());
-
-        if amount > 0 {
-            buffer[0..amount].copy_from_slice(&state.buffer[state.head..state.head + amount]);
+        self.readers
+            .wait_until_with_deadline(
+                || self.closed.get() || self.state.use_mut(|state| state.amount > 0),
+                deadline,
+            )
+            .await?;
+        let amount = self.state.use_mut(|state| {
+            let amount = state
+                .amount
+                .min(state.buffer.len() - state.head)
+                .min(buffer.len());
+            buffer[..amount].copy_from_slice(&state.buffer[state.head..state.head + amount]);
             state.head = (state.head + amount) % state.buffer.len();
             state.amount -= amount;
+            amount
+        });
+        if amount > 0 {
+            self.writers.wake_all();
         }
-
-        self.update_readiness(&state);
-
         Ok(amount)
     }
 
@@ -183,23 +171,31 @@ impl BufferStream {
         }
 
         while !buffer.is_empty() {
-            // TODO: timeout
-            self.write_ready.wait_with_deadline(deadline).await?;
-
-            let mut state = self.state.lock().await?;
+            self.writers
+                .wait_until_with_deadline(
+                    || {
+                        self.closed.get()
+                            || self
+                                .state
+                                .use_mut(|state| state.amount < state.buffer.len())
+                    },
+                    deadline,
+                )
+                .await?;
             if self.closed.get() {
-                return Err(Errno::from_raw_os_error(crate::EPIPE));
+                return Err(Errno::PIPE);
             }
-            let free_head = (state.head + state.amount) % state.buffer.len();
-            let free_amount = state.buffer.len() - state.amount;
-            let free_end = std::cmp::min(free_head + free_amount, state.buffer.len());
-            let amount = std::cmp::min(buffer.len(), free_end - free_head);
-
-            state.buffer[free_head..free_head + amount].copy_from_slice(&buffer[0..amount]);
-            state.amount += amount;
+            let amount = self.state.use_mut(|state| {
+                let tail = (state.head + state.amount) % state.buffer.len();
+                let free = state.buffer.len() - state.amount;
+                let amount = free.min(state.buffer.len() - tail).min(buffer.len());
+                debug_assert!(amount > 0, "writable pipe must make progress");
+                state.buffer[tail..tail + amount].copy_from_slice(&buffer[..amount]);
+                state.amount += amount;
+                amount
+            });
             buffer = &buffer[amount..];
-
-            self.update_readiness(&state);
+            self.readers.wake_all();
         }
 
         Ok(())
@@ -217,8 +213,8 @@ impl BufferStream {
 
     fn mark_closed(&self) {
         self.closed.set(true);
-        self.read_ready.set();
-        self.write_ready.set();
+        self.readers.wake_all();
+        self.writers.wake_all();
     }
 }
 
@@ -371,6 +367,42 @@ mod test {
     }
 
     #[crate::test]
+    async fn blocked_write_rechecks_space_and_honors_deadline() {
+        let stream = BufferStream::new();
+        let deadline = Some(crate::clock_now());
+        assert_ready(stream.write(&[1; 1024], deadline)).unwrap();
+        assert_eq!(
+            assert_ready(stream.write(b"x", deadline)),
+            Err(Errno::TIMEDOUT)
+        );
+
+        let wakes = Arc::new(WakeCount::default());
+        let mut write = pin!(stream.write(b"x", None));
+        assert_eq!(poll_counted(write.as_mut(), &wakes), Poll::Pending);
+        assert_ready(stream.read(&mut [0], None)).unwrap();
+        assert_eq!(wakes.0.swap(0, Ordering::SeqCst), 1);
+        assert_ready(stream.write(b"y", deadline)).unwrap();
+        assert_eq!(poll_counted(write.as_mut(), &wakes), Poll::Pending);
+        stream.close().await.unwrap();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(assert_ready(write), Err(Errno::PIPE));
+    }
+
+    #[crate::test]
+    async fn try_read_honors_deadline_and_leaves_pipe_usable() {
+        let (mut reader, mut writer) = BufferPipe::new();
+        let mut byte = [0];
+        let deadline = Some(crate::clock_now());
+        assert_eq!(
+            futures::poll!(pin!(reader.try_read(&mut byte, deadline))),
+            Poll::Ready(Err(Errno::TIMEDOUT))
+        );
+        assert_ready(writer.write(b"x", None)).unwrap();
+        assert_eq!(assert_ready(reader.try_read(&mut byte, deadline)), Ok(1));
+        assert_eq!(byte, *b"x");
+    }
+
+    #[crate::test]
     async fn peer_close_last_pipe_drop_wakes_reader() {
         let (mut reader, peer) = BufferPipe::new();
         let last_peer = peer.clone();
@@ -383,20 +415,6 @@ mod test {
         drop(last_peer);
 
         assert_eq!(Poll::Ready(Ok(0)), futures::poll!(read.as_mut()));
-    }
-
-    #[crate::test]
-    async fn try_read_honors_deadline_and_leaves_pipe_usable() {
-        let (mut reader, mut writer) = BufferPipe::new();
-        let mut byte = [0];
-        let deadline = Some(crate::clock_now());
-        assert_eq!(
-            futures::poll!(pin!(reader.try_read(&mut byte, deadline))),
-            Poll::Ready(Err(Errno::TIMEDOUT))
-        );
-        writer.write(b"x", None).await.unwrap();
-        assert_eq!(reader.try_read(&mut byte, deadline).await, Ok(1));
-        assert_eq!(byte, *b"x");
     }
 
     #[crate::test]

@@ -50,12 +50,11 @@ impl<T> AsyncLock<T> {
 
     /// Attempts to acquire the lock, waiting for the timeout.
     /// Returns an error if the wait is canceled or the timeout expires.
-    pub async fn lock_with_timeout(
+    pub fn lock_with_timeout(
         &self,
         timeout: Option<Duration>,
-    ) -> Result<AsyncLockRef<'_, T>, TimeoutError> {
-        let deadline = timeout.map(|timeout| crate::clock_now() + timeout);
-        self.lock_with_deadline(deadline).await
+    ) -> impl Future<Output = Result<AsyncLockRef<'_, T>, TimeoutError>> {
+        self.core.lock_with_deadline(timeout)
     }
 
     /// Waits for the lock to be unlocked, then marks it locked and returns an

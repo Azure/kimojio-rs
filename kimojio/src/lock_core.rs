@@ -5,10 +5,12 @@
 use std::{
     cell::{Cell, UnsafeCell},
     ops::{Deref, DerefMut},
-    time::Instant,
 };
 
-use crate::{CanceledError, TimeoutError, async_event::WaitList};
+use crate::{
+    CanceledError, TimeoutError,
+    async_event::{IntoDeadline, WaitList},
+};
 
 // Safety invariant: zero means unclaimed, WRITER means one exclusive claim,
 // and a positive count means that many shared claims. Only guards access T.
@@ -78,15 +80,19 @@ impl<T> LockCore<T, ()> {
 
     pub(crate) async fn lock_with_deadline(
         &self,
-        deadline: Option<Instant>,
+        deadline: impl IntoDeadline,
     ) -> Result<WriteGuard<'_, T, ()>, TimeoutError> {
+        if let Some(guard) = self.try_write() {
+            return Ok(guard);
+        }
+        let deadline = deadline.into_deadline();
         loop {
-            if let Some(guard) = self.try_write() {
-                return Ok(guard);
-            }
             self.writers
                 .wait_until_with_deadline(|| self.can_write(), deadline)
                 .await?;
+            if let Some(guard) = self.try_write() {
+                return Ok(guard);
+            }
         }
     }
 }

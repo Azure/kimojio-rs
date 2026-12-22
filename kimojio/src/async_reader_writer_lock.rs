@@ -15,6 +15,10 @@ pub type WriteRef<'a, T> = WriteGuard<'a, T, WaitList>;
 ///
 /// Allows either multiple readers or a single writer to access the data.
 /// Readers get shared immutable access, while writers get exclusive mutable access.
+///
+/// Wakeups favor writers. When a writer releases the lock, it wakes one waiting
+/// writer if there is one. Otherwise, it wakes all waiting readers. A wakeup
+/// does not reserve the lock: a new reader can acquire it before the woken writer.
 pub struct AsyncReaderWriterLock<T> {
     core: LockCore<T, WaitList>,
 }
@@ -36,7 +40,7 @@ impl<T> AsyncReaderWriterLock<T> {
         self.core.lock_write()
     }
 
-    /// Waits until there are no writers, then returns a `ReadRef` for shared access.
+    /// Waits until no writer holds the lock, then returns a `ReadRef` for shared access.
     ///
     /// Multiple readers can hold `ReadRef` simultaneously, but no writer can
     /// acquire a `WriteRef` while any `ReadRef` exists.

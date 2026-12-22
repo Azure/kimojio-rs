@@ -205,6 +205,7 @@ impl<T> Deref for ReadRef<'_, T> {
 impl<T> Drop for ReadRef<'_, T> {
     fn drop(&mut self) {
         let count = self.core.ownership.get();
+        debug_assert!(count > 0);
         self.core.ownership.set(count - 1);
         if count == 1 {
             self.core.writers.wake_all();

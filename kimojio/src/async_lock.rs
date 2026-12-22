@@ -1,18 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//! AsyncLock is an interior mutability struct appropriate for shared access to
-//! data from a single thread but multiple tasks.
-//!
-//! It guarantees that only a single AsyncLockRef will be live in any task at
-//! any given time.
-//!
-//! As a consequence it is safe to borrow from the AsyncLockRef both mutably and
-//! immutably since the borrow lifetime will be bounded by the single
-//! AsyncLockRef lifetime.
-//!
-//! Other tasks that attempt to access the interior data using the lock() method
-//! while the lock is locked will be suspended until the lock is released.
-//!
+//! A mutex shared by tasks on one thread. A wake invites a retry, not access.
+
+// Safety invariant: only a guard can access the initialized T in `value`.
+// `try_lock` is the only guard constructor. It changes false to true before
+// returning a guard, with no suspension or callback in between. The lock is
+// !Sync, so another thread cannot race this transition. All async paths retry
+// `try_lock`, even after a wake. Canceling a wait grants no access.
+//
+// The guard is neither Copy nor Clone. Only its destructor clears `locked`,
+// after all borrows of the guard have ended. Forgetting it leaves the lock
+// held. A waiter may reenter during wake, so the destructor must not touch
+// `value` or change ownership again after clearing `locked`.
 use std::{
     borrow::{Borrow, BorrowMut},
     cell::{Cell, UnsafeCell},
@@ -112,14 +111,19 @@ impl<T> Deref for AsyncLockRef<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: there is only one AsyncLockRef at a time
+        // SAFETY: `parent` keeps the cell and its initialized, aligned T alive.
+        // The invariant above excludes other guards. The returned reference
+        // borrows `self`, preventing mutable access or release through this guard.
         unsafe { &*self.parent.value.get() }
     }
 }
 
 impl<T> DerefMut for AsyncLockRef<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: there is only one AsyncLockRef at a time
+        // SAFETY: `parent` keeps the initialized T in place. UnsafeCell::get
+        // points to that T. No other guard can access it, and the exclusive
+        // borrow of this guard prevents a second access or release for the
+        // lifetime of the returned reference.
         unsafe { &mut *self.parent.value.get() }
     }
 }
@@ -152,6 +156,27 @@ mod test {
         AsyncEvent, AsyncLock,
         operations::{self, spawn_task},
     };
+
+    #[test]
+    fn lock_aliasing_mutex_reborrows_and_forget() {
+        use crate::test_support::assert_ready;
+        use std::borrow::{Borrow, BorrowMut};
+
+        let lock = AsyncLock::new(1);
+        let mut guard = assert_ready(lock.lock()).unwrap();
+        let value: &mut i32 = guard.borrow_mut();
+        assert!(lock.try_lock().is_none());
+        *value += 1;
+        let shared: &i32 = guard.borrow();
+        assert_eq!((*shared, *guard), (2, 2));
+        drop(guard);
+
+        let mut next = assert_ready(lock.lock_with_deadline(None)).unwrap();
+        *next += 1;
+        assert_eq!(*next, 3);
+        std::mem::forget(next);
+        assert!(lock.try_lock().is_none());
+    }
 
     #[crate::test]
     async fn async_lock_test() {

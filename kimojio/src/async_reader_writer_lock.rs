@@ -1,22 +1,19 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//! AsyncReaderWriterLock is an interior mutability struct appropriate for
-//! shared access to data from a single thread but multiple tasks.
-//!
-//! It guarantess that only a single WriteRef will be live in any task at any
-//! given time or that many ReadRef may be live across many tasks at any given
-//! time. There will never be a live WriteRef if there is any live ReadRef, but
-//! there may be many ReadRef if there is no WriteRef.
-//!
-//! Only WriteRef gives mutable access, so the saftey guarantees are similar to
-//! AsyncLock.
-//!
-//! For ReadRef, you can only get const reference access.  You can work around
-//! that by creating an AsyncReaderWriterLock around a RefCell, but then it
-//! would be your responsbility to be careful to make sure that you only borrow
-//! in a way that does not conflict. This is the same restriction that always
-//! exists for RefCell.
-//!
+//! A single-threaded lock for concurrent readers or one exclusive writer.
+
+// Safety invariant: `Readers(n)` accounts for n unreleased read guards and
+// no writer. `Writer` accounts for one unreleased write guard and no readers.
+// Only these guards access the initialized T in `data`. The lock starts at
+// Readers(0). Only try_read and try_write issue guards. Neither can suspend
+// or invoke user code between checking ownership and recording the claim.
+// The lock is !Sync, so no other thread can race either transition.
+//
+// Guards cannot be copied or cloned. Drop releases exactly one claim after
+// borrows of that guard end, before any potentially reentrant wake. Neither
+// destructor accesses T or updates ownership after release. Forgetting a
+// guard keeps its claim. Upgrade drops its reader before competing to write.
+// Waits, including canceled waits, never reserve ownership.
 
 use crate::{CanceledError, async_event::WaitList};
 use std::cell::{Cell, UnsafeCell};
@@ -53,22 +50,43 @@ impl<T> AsyncReaderWriterLock<T> {
         }
     }
 
+    fn try_write(&self) -> Option<WriteRef<'_, T>> {
+        if !matches!(self.ownership.get(), Ownership::Readers(0)) {
+            return None;
+        }
+        self.ownership.set(Ownership::Writer);
+        Some(WriteRef { parent: self })
+    }
+
+    fn try_read(&self) -> Option<ReadRef<'_, T>> {
+        let Ownership::Readers(count) = self.ownership.get() else {
+            return None;
+        };
+        // Wrapping to zero would admit a writer while readers still exist.
+        self.ownership.set(Ownership::Readers(
+            count.checked_add(1).expect("reader count overflow"),
+        ));
+        Some(ReadRef { parent: self })
+    }
+
     /// Wait until there are no readers or writers and then return a WriteRef
     /// that will allow mutable or immutable access as long as it is live.
     pub async fn lock_write(&self) -> Result<WriteRef<'_, T>, CanceledError> {
-        let available = || matches!(self.ownership.get(), Ownership::Readers(0));
-        if !available() {
+        loop {
+            if let Some(writer) = self.try_write() {
+                return Ok(writer);
+            }
             // A canceled writer may be the only task woken by WriteRef::drop.
             let wake_readers = scopeguard::guard((), |_| {
                 if matches!(self.ownership.get(), Ownership::Readers(_)) {
                     self.readers.wake_all();
                 }
             });
-            self.writers.wait_until(available).await?;
+            self.writers
+                .wait_until(|| matches!(self.ownership.get(), Ownership::Readers(0)))
+                .await?;
             scopeguard::ScopeGuard::into_inner(wake_readers);
         }
-        self.ownership.set(Ownership::Writer);
-        Ok(WriteRef { parent: self })
     }
 
     /// Waits until there are no writers, then returns a `ReadRef` for shared access.
@@ -76,16 +94,14 @@ impl<T> AsyncReaderWriterLock<T> {
     /// Multiple readers can hold `ReadRef` simultaneously, but no writer can
     /// acquire a `WriteRef` while any `ReadRef` exists.
     pub async fn lock_read(&self) -> Result<ReadRef<'_, T>, CanceledError> {
-        self.readers
-            .wait_until(|| matches!(self.ownership.get(), Ownership::Readers(_)))
-            .await?;
-        let Ownership::Readers(count) = self.ownership.get() else {
-            unreachable!()
-        };
-        self.ownership.set(Ownership::Readers(
-            count.checked_add(1).expect("reader count overflow"),
-        ));
-        Ok(ReadRef { parent: self })
+        loop {
+            if let Some(reader) = self.try_read() {
+                return Ok(reader);
+            }
+            self.readers
+                .wait_until(|| matches!(self.ownership.get(), Ownership::Readers(_)))
+                .await?;
+        }
     }
 }
 
@@ -104,14 +120,18 @@ impl<T> Deref for WriteRef<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: Only one WriteRef can exist at a time
+        // SAFETY: `parent` keeps the cell and its initialized, aligned T alive.
+        // Writer excludes every other guard. The returned reference borrows
+        // this guard, so it cannot be mutably borrowed or dropped meanwhile.
         unsafe { &*self.parent.data.get() }
     }
 }
 
 impl<T> DerefMut for WriteRef<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: Only one WriteRef can exist at a time
+        // SAFETY: `parent` keeps the initialized T in place. UnsafeCell::get
+        // points to that T. Writer excludes all other guards and `&mut self`
+        // excludes other borrows or release of this guard until the result expires.
         unsafe { &mut *self.parent.data.get() }
     }
 }
@@ -151,7 +171,9 @@ impl<T> Deref for ReadRef<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: If there is any ReadRef then there is no WriteRef.
+        // SAFETY: `parent` keeps the cell and its initialized, aligned T alive.
+        // The result borrows this guard, keeping its reader claim outstanding.
+        // That excludes writers, and other readers only create shared references.
         unsafe { &*self.parent.data.get() }
     }
 }
@@ -182,6 +204,52 @@ mod test {
         AsyncEvent, AsyncReaderWriterLock, operations,
         test_support::{WakeCount, assert_ready, expect_progress, poll_counted},
     };
+
+    #[test]
+    fn lock_aliasing_readers_upgrade_and_writer_reborrow() {
+        let lock = AsyncReaderWriterLock::new(1);
+        let first = assert_ready(lock.lock_read()).unwrap();
+        let shared = &*first;
+        let second = lock.try_read().unwrap();
+        assert!(lock.try_write().is_none());
+        assert_eq!(*shared, *second);
+        drop(second);
+        assert!(lock.try_write().is_none());
+        assert_eq!(*shared, 1);
+
+        let mut writer = assert_ready(first.upgrade()).unwrap();
+        let exclusive = &mut *writer;
+        assert!(lock.try_read().is_none());
+        assert!(lock.try_write().is_none());
+        *exclusive += 1;
+        assert_eq!(*writer, 2);
+        drop(writer);
+        assert_eq!(*lock.try_read().unwrap(), 2);
+    }
+
+    #[test]
+    fn lock_aliasing_forgotten_guards_keep_their_claims() {
+        let lock = AsyncReaderWriterLock::new(());
+        std::mem::forget(lock.try_read().unwrap());
+        drop(lock.try_read().unwrap());
+        assert!(lock.try_write().is_none());
+
+        let lock = AsyncReaderWriterLock::new(());
+        std::mem::forget(assert_ready(lock.lock_write()).unwrap());
+        assert!(lock.try_read().is_none());
+        assert!(lock.try_write().is_none());
+    }
+
+    #[test]
+    fn lock_aliasing_reader_overflow_cannot_admit_a_writer() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let lock = AsyncReaderWriterLock::new(());
+        // Model the state after forgetting usize::MAX readers.
+        lock.ownership.set(super::Ownership::Readers(usize::MAX));
+        assert!(catch_unwind(AssertUnwindSafe(|| lock.try_read())).is_err());
+        assert!(lock.try_write().is_none());
+    }
 
     #[crate::test]
     async fn last_reader_wakes_writer() {

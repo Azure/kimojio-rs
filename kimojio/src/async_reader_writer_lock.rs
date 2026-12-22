@@ -59,7 +59,7 @@ impl<T: Default> Default for AsyncReaderWriterLock<T> {
 mod test {
     use std::{
         collections::HashSet,
-        pin::pin,
+        pin::{Pin, pin},
         rc::Rc,
         sync::{Arc, atomic::Ordering},
     };
@@ -161,6 +161,88 @@ mod test {
         *next = 5;
         drop(next);
         assert_eq!(*assert_ready(lock.lock_read()).unwrap(), 5);
+    }
+
+    fn queue<F: Future>(future: F) -> (Pin<Box<F>>, Arc<WakeCount>) {
+        let wakes = Arc::new(WakeCount::default());
+        let mut future = Box::pin(future);
+        assert!(poll_counted(future.as_mut(), &wakes).is_pending());
+        (future, wakes)
+    }
+
+    #[crate::test]
+    async fn dropping_waiting_writer_leaves_readers_asleep_while_write_locked() {
+        let lock = AsyncReaderWriterLock::new(());
+        let guard = assert_ready(lock.lock_write()).unwrap();
+        let (reader, wakes) = queue(lock.lock_read());
+        let (writer, _) = queue(lock.lock_write());
+
+        drop(writer);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        drop(guard);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(assert_ready(reader).is_ok());
+    }
+
+    #[crate::test]
+    async fn dropping_notified_writer_wakes_readers_even_if_another_reader_acquired() {
+        let lock = AsyncReaderWriterLock::new(42);
+        let guard = assert_ready(lock.lock_write()).unwrap();
+        let (reader, reader_wakes) = queue(lock.lock_read());
+        let (writer, writer_wakes) = queue(lock.lock_write());
+        drop(guard);
+        assert_eq!(writer_wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(reader_wakes.0.load(Ordering::SeqCst), 0);
+
+        let other = assert_ready(lock.lock_read()).unwrap();
+        drop(writer);
+        assert_eq!(reader_wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(*assert_ready(reader).unwrap(), *other);
+    }
+
+    #[crate::test]
+    async fn writer_and_upgrade_contend_before_queued_readers() {
+        use futures::future::Either;
+
+        for upgrade_first in [false, true] {
+            let lock = AsyncReaderWriterLock::new(0);
+            let reader = assert_ready(lock.lock_read()).unwrap();
+            let upgrading = assert_ready(lock.lock_read()).unwrap();
+            let mut writers = [
+                Either::Left(lock.lock_write()),
+                Either::Right(upgrading.upgrade()),
+            ]
+            .map(queue);
+            drop(reader);
+
+            // Both writers wake. Run each as the winner in turn.
+            if upgrade_first {
+                writers.reverse();
+            }
+            let [(first, first_wakes), (mut second, second_wakes)] = writers;
+            assert_eq!(first_wakes.0.load(Ordering::SeqCst), 1);
+            assert_eq!(second_wakes.0.swap(0, Ordering::SeqCst), 1);
+            let mut first = assert_ready(first).unwrap();
+            *first += 1;
+            assert!(poll_counted(second.as_mut(), &second_wakes).is_pending());
+
+            let readers = [queue(lock.lock_read()), queue(lock.lock_read())];
+            drop(first);
+            assert_eq!(second_wakes.0.load(Ordering::SeqCst), 1);
+            let mut second = assert_ready(second).unwrap();
+            assert_eq!(*second, 1);
+            *second += 1;
+            for (_, wakes) in &readers {
+                assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+            }
+            drop(second);
+
+            let readers = readers.map(|(reader, wakes)| {
+                assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+                assert_ready(reader).unwrap()
+            });
+            assert_eq!((*readers[0], *readers[1]), (2, 2));
+        }
     }
 
     #[crate::test]

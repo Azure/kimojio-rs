@@ -36,26 +36,27 @@ use crate::{
 /// a Kimojio sender can submit MSG_RING on its active ring; other senders use
 /// the receiver's shared eventfd without creating a runtime.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the runtime cannot create its shared wakeup descriptor.
+/// Returns the OS error if the runtime cannot create its shared wakeup
+/// descriptor. You can retry after freeing descriptors. Once initialized,
+/// the runtime reuses the descriptor for all events and task wakers.
 ///
 /// ```
 /// use kimojio::operations;
 ///
 /// kimojio::run(0, async {
-///     let (sender, mut receiver) = operations::remote_event();
+///     let (sender, mut receiver) = operations::remote_event()?;
 ///     let worker = std::thread::spawn(move || sender.notify());
 ///     receiver.wait().await.unwrap();
 ///     worker.join().unwrap().unwrap();
-/// }).unwrap().unwrap();
+///     Ok::<(), kimojio::Errno>(())
+/// }).unwrap().unwrap().unwrap();
 /// ```
-pub fn remote_event() -> (RemoteEventSender, RemoteEventReceiver) {
+pub fn remote_event() -> Result<(RemoteEventSender, RemoteEventReceiver), Errno> {
     let mut state = TaskState::get();
     let state = &mut *state;
-    let events = state
-        .remote_events
-        .get_or_insert_with(|| RemoteEvents::for_ring(&state.ring));
+    let events = RemoteEvents::get_or_init(&mut state.remote_events, &state.ring)?;
     let mut registry = events.registry.borrow_mut();
     let index = registry.slots.insert_fn(|index| Registration {
         shared: Arc::new(SharedEvent {
@@ -70,14 +71,14 @@ pub fn remote_event() -> (RemoteEventSender, RemoteEventReceiver) {
         registry.blocks.push(Block::default());
     }
     let shared = &registry.slots.get(index).unwrap().shared;
-    (
+    Ok((
         RemoteEventSender(shared.clone()),
         RemoteEventReceiver {
             shared: shared.clone(),
             events: Rc::downgrade(events),
             index,
         },
-    )
+    ))
 }
 
 const NOTIFIED: u8 = 1;
@@ -302,8 +303,8 @@ enum RingWake {
 }
 
 impl WakeTarget {
-    fn new(ring: &crate::task::Ring) -> Self {
-        let mut target = Self::eventfd_only();
+    fn new(ring: &crate::task::Ring) -> Result<Self, Errno> {
+        let mut target = Self::eventfd_only()?;
         // The MSG_RING opcode probe doesn't tell us whether a sender without
         // its own ring can post a CQE. Send one harmless wake to find out.
         if let Ok(fd) = ring.duplicate_fd() {
@@ -313,15 +314,14 @@ impl WakeTarget {
                 RingWake::Peer(Arc::new(fd))
             });
         }
-        target
+        Ok(target)
     }
 
-    fn eventfd_only() -> Self {
-        Self {
+    fn eventfd_only() -> Result<Self, Errno> {
+        Ok(Self {
             ring: None,
-            event_fd: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-                .expect("cannot create remote event wakeup descriptor"),
-        }
+            event_fd: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
+        })
     }
 
     fn signal(&self) {
@@ -391,8 +391,14 @@ pub(crate) struct RemoteEvents {
 }
 
 impl RemoteEvents {
-    pub(crate) fn for_ring(ring: &crate::task::Ring) -> Rc<Self> {
-        Rc::new(Self::new(WakeTarget::new(ring)))
+    pub(crate) fn get_or_init<'a>(
+        slot: &'a mut Option<Rc<Self>>,
+        ring: &crate::task::Ring,
+    ) -> Result<&'a Rc<Self>, Errno> {
+        match slot {
+            Some(events) => Ok(events),
+            None => Ok(slot.insert(Rc::new(Self::new(WakeTarget::new(ring)?)))),
+        }
     }
 
     fn new(target: WakeTarget) -> Self {
@@ -529,6 +535,57 @@ mod tests {
     static_assertions::assert_impl_all!(RemoteEventSender: Send, Sync, Clone);
     static_assertions::assert_not_impl_any!(RemoteEventReceiver: Send, Sync);
 
+    #[test]
+    fn remote_event_retries_after_descriptor_exhaustion() {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+        const CHILD: &str = "KIMOJIO_REMOTE_EVENT_RLIMIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        // Create the rings first. Scheduling even the main task initializes
+        // the shared wake descriptor, so exhaust descriptors before block_on.
+        let mut runtime = crate::Runtime::new(0, crate::configuration::Configuration::new());
+        let limit = getrlimit(Resource::Nofile);
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(0),
+                ..limit
+            },
+        )
+        .unwrap();
+        let result = operations::remote_event();
+        setrlimit(Resource::Nofile, limit).unwrap();
+        assert_eq!(result.err(), Some(Errno::MFILE));
+
+        let (sender, mut receiver) = operations::remote_event().unwrap();
+        runtime
+            .block_on(async move {
+                let mut wait = std::pin::pin!(receiver.wait());
+                assert!(futures::poll!(&mut wait).is_pending());
+                let worker = std::thread::spawn(move || sender.notify());
+                operations::timeout_at(Instant::now() + Duration::from_secs(5), wait)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                worker.join().unwrap().unwrap();
+            })
+            .unwrap()
+            .unwrap();
+    }
+
     #[crate::test]
     async fn colliding_notifications_only_wake_their_own_waiters() {
         use std::task::{Context, Wake};
@@ -542,7 +599,7 @@ mod tests {
         }
 
         let (senders, mut receivers): (Vec<_>, Vec<_>) =
-            (0..=2 * LANES).map(|_| remote_event()).unzip();
+            (0..=2 * LANES).map(|_| remote_event().unwrap()).unzip();
         let mut waits = Vec::new();
         let mut counters = Vec::new();
         for rx in receivers.iter_mut().step_by(LANES) {
@@ -574,13 +631,13 @@ mod tests {
 
     #[crate::test]
     async fn forgotten_wait_does_not_survive_slot_reuse() {
-        let (old, mut rx) = remote_event();
+        let (old, mut rx) = remote_event().unwrap();
         let mut wait = Box::pin(rx.wait());
         assert!(futures::poll!(&mut wait).is_pending());
         std::mem::forget(wait);
         old.notify().unwrap();
         drop(rx);
-        let (tx, mut rx) = remote_event();
+        let (tx, mut rx) = remote_event().unwrap();
         assert_eq!(old.notify(), Err(ChannelError::Closed));
         let last = tx.clone();
         drop(tx);
@@ -594,7 +651,7 @@ mod tests {
 
     #[crate::test]
     async fn notifications_coalesce_and_survive_cancel_after_wake() {
-        let (tx, mut rx) = remote_event();
+        let (tx, mut rx) = remote_event().unwrap();
         let mut first = Box::pin(rx.wait());
         let mut registered = false;
         poll_fn(|cx| {
@@ -621,13 +678,13 @@ mod tests {
 
     #[crate::test]
     async fn closure_wakes_waiter_and_is_visible_to_clones() {
-        let (tx, rx) = remote_event();
+        let (tx, rx) = remote_event().unwrap();
         let other = tx.clone();
         drop(rx);
         assert!(tx.is_closed());
         assert_eq!(other.notify(), Err(ChannelError::Closed));
 
-        let (tx, mut rx) = remote_event();
+        let (tx, mut rx) = remote_event().unwrap();
         let worker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
             drop(tx);
@@ -648,7 +705,7 @@ mod tests {
         let outcome = crate::run_with_configuration(
             0,
             async {
-                let (tx, mut rx) = remote_event();
+                let (tx, mut rx) = remote_event().unwrap();
                 let (started, ready) = futures::channel::oneshot::channel();
                 let task = operations::spawn_task(async move {
                     started.send(()).unwrap();
@@ -683,7 +740,7 @@ mod tests {
         crate::run_with_configuration(
             0,
             async {
-                let (tx, mut rx) = remote_event();
+                let (tx, mut rx) = remote_event().unwrap();
                 let task = operations::spawn_task(async move {
                     let mut waits = FuturesUnordered::new();
                     waits.push(rx.wait());
@@ -713,7 +770,7 @@ mod tests {
             next.map(|deadline| deadline.saturating_duration_since(now))
         });
         let start = operations::virtual_clock_now();
-        let (tx, mut rx) = remote_event();
+        let (tx, mut rx) = remote_event().unwrap();
         drop(operations::spawn_task(async move { tx }));
         assert_eq!(
             operations::timeout_at(start + Duration::from_secs(1), rx.wait()).await,
@@ -725,7 +782,9 @@ mod tests {
 
     #[test]
     fn runtime_shutdown_disconnects_handles_that_outlive_it() {
-        let (tx, mut rx) = crate::run(0, async { remote_event() }).unwrap().unwrap();
+        let (tx, mut rx) = crate::run(0, async { remote_event().unwrap() })
+            .unwrap()
+            .unwrap();
         assert!(tx.is_closed());
         assert_eq!(tx.notify(), Err(ChannelError::Closed));
         crate::run(0, async move {
@@ -740,8 +799,8 @@ mod tests {
         crate::run_test_with_handle(
             "remote_busy",
             async |_| {
-                let (a, mut first) = remote_event();
-                let (b, mut second) = remote_event();
+                let (a, mut first) = remote_event().unwrap();
+                let (b, mut second) = remote_event().unwrap();
                 let worker = std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(5));
                     b.notify().unwrap();
@@ -764,7 +823,7 @@ mod tests {
         let mut workers = Vec::new();
         let barrier = Arc::new(std::sync::Barrier::new(5));
         for _ in 0..4 {
-            let (tx, mut rx) = remote_event();
+            let (tx, mut rx) = remote_event().unwrap();
             tasks.push(operations::spawn_task(async move { rx.wait().await }));
             let start = barrier.clone();
             workers.push(std::thread::spawn(move || {
@@ -793,7 +852,7 @@ mod tests {
         let not_a_ring = eventfd(0, EventfdFlags::CLOEXEC).unwrap();
         let target = WakeTarget {
             ring: Some(RingWake::Ringless(not_a_ring)),
-            ..WakeTarget::eventfd_only()
+            ..WakeTarget::eventfd_only().unwrap()
         };
         TaskState::get().remote_events = Some(Rc::new(RemoteEvents::new(target)));
         check_sleep_transitions().await;
@@ -801,8 +860,9 @@ mod tests {
 
     #[crate::test]
     async fn eventfd_fallback_rearms_after_each_wake() {
-        TaskState::get().remote_events =
-            Some(Rc::new(RemoteEvents::new(WakeTarget::eventfd_only())));
+        TaskState::get().remote_events = Some(Rc::new(RemoteEvents::new(
+            WakeTarget::eventfd_only().unwrap(),
+        )));
         check_sleep_transitions().await;
     }
 
@@ -818,9 +878,9 @@ mod tests {
         let destination = TaskState::get().ring.duplicate_fd().unwrap();
         TaskState::get().remote_events = Some(Rc::new(RemoteEvents::new(WakeTarget {
             ring: Some(RingWake::Peer(Arc::new(destination))),
-            ..WakeTarget::eventfd_only()
+            ..WakeTarget::eventfd_only().unwrap()
         })));
-        let (peer, mut receiver) = remote_event();
+        let (peer, mut receiver) = remote_event().unwrap();
         let external = peer.clone();
         let deadline = Instant::now() + Duration::from_secs(5);
         let producer = std::thread::spawn(move || {
@@ -867,7 +927,7 @@ mod tests {
         let not_a_ring = eventfd(0, EventfdFlags::CLOEXEC).unwrap();
         let target = WakeTarget {
             ring: Some(RingWake::Peer(Arc::new(not_a_ring))),
-            ..WakeTarget::eventfd_only()
+            ..WakeTarget::eventfd_only().unwrap()
         };
         let before = TaskState::get().stats.in_flight_io.get();
         {
@@ -882,7 +942,7 @@ mod tests {
     }
 
     async fn check_sleep_transitions() {
-        let (tx, mut rx) = remote_event();
+        let (tx, mut rx) = remote_event().unwrap();
         let (start, requests) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             for i in requests {

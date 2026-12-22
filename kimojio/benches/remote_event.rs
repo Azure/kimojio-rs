@@ -55,9 +55,11 @@ fn measure_read() {
 // Post after polling the wait so the runtime must dispatch it. No other
 // thread or kernel wakeup contributes to the registration scaling measurement.
 async fn measure_dispatch() {
-    let (tx, mut rx) = operations::remote_event();
+    let (tx, mut rx) = operations::remote_event().unwrap();
     for count in [0, 3, 63, 4095, 0] {
-        let mut others: Vec<_> = (0..count).map(|_| operations::remote_event()).collect();
+        let mut others: Vec<_> = (0..count)
+            .map(|_| operations::remote_event().unwrap())
+            .collect();
         for active in [false, true] {
             let mut parked = Vec::with_capacity(count);
             if active {
@@ -98,7 +100,7 @@ async fn measure_dispatch() {
 }
 
 async fn measure_wakes(producer_cpu: usize, count: usize, delay: Duration) {
-    let (sender, mut receiver) = operations::remote_event();
+    let (sender, mut receiver) = operations::remote_event().unwrap();
     let requested = Arc::new(AtomicUsize::new(0));
     let requests = requested.clone();
     let warmup = count / 10;

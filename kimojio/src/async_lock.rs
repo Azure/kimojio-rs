@@ -15,12 +15,12 @@
 //!
 use std::{
     borrow::{Borrow, BorrowMut},
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     ops::{Deref, DerefMut},
     time::{Duration, Instant},
 };
 
-use crate::{AsyncEvent, CanceledError, TimeoutError};
+use crate::{CanceledError, TimeoutError, async_event::WaitList};
 
 /// An async-aware mutex for single-threaded, multi-task environments.
 ///
@@ -29,7 +29,8 @@ use crate::{AsyncEvent, CanceledError, TimeoutError};
 /// to acquire the lock will be suspended until it is released.
 pub struct AsyncLock<T> {
     value: UnsafeCell<T>,
-    unlocked: AsyncEvent,
+    locked: Cell<bool>,
+    waiters: WaitList,
 }
 
 // Ensure that AsyncLock is always !Send and !Sync
@@ -38,45 +39,40 @@ static_assertions::const_assert!(impls::impls!(AsyncLock<()>: !Send & !Sync));
 impl<T> AsyncLock<T> {
     /// Creates a new `AsyncLock` containing the given value.
     pub fn new(value: T) -> Self {
-        let unlocked = AsyncEvent::new();
-        unlocked.set();
-
         Self {
             value: UnsafeCell::new(value),
-            unlocked,
+            locked: Cell::new(false),
+            waiters: WaitList::new(),
         }
     }
 
     /// Attempts to acquire the lock without waiting.
     /// Returns None if the lock is already held by another task.
     pub fn try_lock(&self) -> Option<AsyncLockRef<'_, T>> {
-        if self.unlocked.is_set() {
-            self.unlocked.reset();
-            Some(AsyncLockRef { parent: self })
-        } else {
-            None
+        if self.locked.replace(true) {
+            return None;
         }
+        Some(AsyncLockRef { parent: self })
     }
 
     /// Attempts to acquire the lock, waiting until the deadline.
-    /// Returns None if the lock is already held by another task or the
-    /// deadline is reached before the lock is acquired.
+    /// Returns an error if the wait is canceled or the deadline expires.
     pub async fn lock_with_deadline(
         &self,
         deadline: Option<Instant>,
     ) -> Result<AsyncLockRef<'_, T>, TimeoutError> {
-        self.unlocked.wait_with_deadline(deadline).await?;
-
-        // Due to single threaded nature of uringruntime, if we get
-        // here then we know either unlocked is set, or deadline
-        // has elapsed.  In either case, try_lock will return the
-        // correct result.
-        self.try_lock().ok_or(TimeoutError::Timeout)
+        loop {
+            if let Some(guard) = self.try_lock() {
+                return Ok(guard);
+            }
+            self.waiters
+                .wait_until_with_deadline(|| !self.locked.get(), deadline)
+                .await?;
+        }
     }
 
     /// Attempts to acquire the lock, waiting for the timeout.
-    /// Returns None if the lock is already held by another task or the
-    /// timeout is reached before the lock is acquired.
+    /// Returns an error if the wait is canceled or the timeout expires.
     pub async fn lock_with_timeout(
         &self,
         timeout: Option<Duration>,
@@ -89,11 +85,12 @@ impl<T> AsyncLock<T> {
     /// AsyncLockRef that can be used to get mutable and immutable access to the
     /// underlying data.
     pub async fn lock(&self) -> Result<AsyncLockRef<'_, T>, CanceledError> {
-        while !self.unlocked.is_set() {
-            self.unlocked.wait().await?;
+        loop {
+            if let Some(guard) = self.try_lock() {
+                return Ok(guard);
+            }
+            self.waiters.wait_until(|| !self.locked.get()).await?;
         }
-        self.unlocked.reset();
-        Ok(AsyncLockRef { parent: self })
     }
 }
 
@@ -128,8 +125,10 @@ impl<T> DerefMut for AsyncLockRef<'_, T> {
 }
 
 impl<T> Drop for AsyncLockRef<'_, T> {
+    #[inline]
     fn drop(&mut self) {
-        self.parent.unlocked.set_wake_one();
+        self.parent.locked.set(false);
+        self.parent.waiters.wake_one();
     }
 }
 
@@ -175,6 +174,38 @@ mod test {
         task.await.unwrap();
 
         assert_eq!(*l.lock().await.unwrap(), 101);
+    }
+
+    #[crate::test]
+    async fn waiter_can_reacquire_during_wake() {
+        use std::{
+            sync::Arc,
+            task::{Context, Wake, Waker},
+        };
+
+        thread_local! {
+            static LOCK: AsyncLock<usize> = AsyncLock::new(0);
+        }
+        struct Reacquire;
+        impl Wake for Reacquire {
+            fn wake(self: Arc<Self>) {
+                LOCK.with(|lock| *lock.try_lock().unwrap() += 1);
+            }
+        }
+
+        LOCK.with(|lock| {
+            let guard = lock.try_lock().unwrap();
+            let mut waiting = std::pin::pin!(lock.lock());
+            let waker = Waker::from(Arc::new(Reacquire));
+            assert!(
+                waiting
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(guard);
+            assert_eq!(*lock.try_lock().unwrap(), 1);
+        });
     }
 
     #[crate::test]

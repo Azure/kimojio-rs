@@ -36,6 +36,9 @@ const SSL_ERROR_WANT_ASYNC_JOB: c_int = 10;
 const SSL_ERROR_WANT_CLIENT_HELLO_CB: c_int = 11;
 const SSL_ERROR_WANT_RETRY_VERIFY: c_int = 12;
 
+// OpenSSL documents these return values but does not define public constants.
+const CRYPTO_SECURE_HEAP_INIT_SUCCESS: c_int = 1;
+
 #[allow(non_camel_case_types)]
 #[derive(Debug)]
 pub enum OpensslErrorType {
@@ -79,30 +82,37 @@ impl std::fmt::Display for TlsServerError {
     }
 }
 
+/// Lock to ensure that secure heap is only initialized once, by one caller.
+static SECURE_HEAP_INIT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// Initializes OpenSSL's process-wide secure heap.
 ///
 /// Call this before creating an `SslContext`, loading private keys, or making
-/// other OpenSSL calls that allocate secrets. The heap cannot be reconfigured
-/// after initialization. Repeated calls are successful once the heap is
-/// initialized.
+/// other OpenSSL calls. The heap cannot be reconfigured after initialization.
+/// A call after the heap has already been initialized fails.
 pub fn init_secure_heap(size: usize, min_block_size: usize) -> Result<(), TlsServerError> {
-    if size == 0 || min_block_size == 0 {
+    let _init_guard = SECURE_HEAP_INIT_LOCK.write().expect("init lock poisoned!");
+
+    if !size.is_power_of_two()
+        || (min_block_size != 0
+            && (!min_block_size.is_power_of_two() || min_block_size >= size / 4))
+    {
+        // Invalid heap size or minimum block size configuration will cause OpenSSL to assert,
+        // so we reject it early.
         return Err(TlsServerError::Errno(Errno::INVAL));
     }
-    if secure_heap_initialized() {
-        return Ok(());
-    }
 
-    if unsafe { CRYPTO_secure_malloc_init(size, min_block_size) } == 1 {
-        Ok(())
-    } else {
-        Err(TlsServerError::TlsError(ErrorStack::get()))
+    match unsafe { CRYPTO_secure_malloc_init(size, min_block_size) } {
+        CRYPTO_SECURE_HEAP_INIT_SUCCESS => Ok(()),
+        _ => Err(TlsServerError::TlsError(ErrorStack::get())),
     }
 }
 
 /// Returns whether OpenSSL's secure heap has been initialized.
 pub fn secure_heap_initialized() -> bool {
-    unsafe { CRYPTO_secure_malloc_initialized() == 1 }
+    let _init_guard = SECURE_HEAP_INIT_LOCK.read().expect("init lock poisoned!");
+
+    unsafe { CRYPTO_secure_malloc_initialized() == CRYPTO_SECURE_HEAP_INIT_SUCCESS }
 }
 
 pub fn get_error_details(code: u64) -> (String, String, Option<String>) {
@@ -630,21 +640,6 @@ mod tests {
             Response::Success(amount) => assert_eq!(amount, expected),
             _ => panic!("expected success response"),
         }
-    }
-
-    #[test]
-    fn secure_heap_can_be_initialized_idempotently() {
-        init_secure_heap(1024 * 1024, 16).unwrap();
-        init_secure_heap(1024, 8).unwrap();
-        assert!(secure_heap_initialized());
-    }
-
-    #[test]
-    fn secure_heap_rejects_zero_sized_initialization() {
-        assert!(matches!(
-            init_secure_heap(0, 16),
-            Err(TlsServerError::Errno(Errno::INVAL))
-        ));
     }
 
     #[test]

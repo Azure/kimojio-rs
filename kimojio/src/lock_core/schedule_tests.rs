@@ -237,7 +237,7 @@ impl Model {
             return None;
         }
         let available = !self.slots.contains(&Slot::Writing);
-        if !self.canceled[i] && !(available && self.writers.iter().any(|&id| id != i)) {
+        if !(self.canceled[i] || (available && self.writers.iter().any(|&id| id != i))) {
             return None;
         }
         let mut next = self.clone();

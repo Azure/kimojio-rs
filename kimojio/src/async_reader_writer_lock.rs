@@ -18,9 +18,15 @@
 //! exists for RefCell.
 //!
 
-use crate::{CanceledError, async_event::AsyncEvent};
+use crate::{CanceledError, async_event::WaitList};
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
+
+#[derive(Clone, Copy)]
+enum Ownership {
+    Readers(usize),
+    Writer,
+}
 
 /// A reader-writer lock for single-threaded, multi-task environments.
 ///
@@ -28,10 +34,9 @@ use std::ops::{Deref, DerefMut};
 /// Readers get shared immutable access, while writers get exclusive mutable access.
 pub struct AsyncReaderWriterLock<T> {
     data: UnsafeCell<T>,
-    readers: Cell<usize>,
-    writer: Cell<bool>,
-    read_event: AsyncEvent,
-    write_event: AsyncEvent,
+    ownership: Cell<Ownership>,
+    readers: WaitList,
+    writers: WaitList,
 }
 
 // Ensure that AsyncReaderWriterLock is always !Send and !Sync
@@ -40,37 +45,29 @@ static_assertions::const_assert!(impls::impls!(AsyncReaderWriterLock<()>: !Send 
 impl<T> AsyncReaderWriterLock<T> {
     /// Creates a new `AsyncReaderWriterLock` containing the given value.
     pub fn new(value: T) -> Self {
-        let read_event = AsyncEvent::new();
-        read_event.set();
-        let write_event = AsyncEvent::new();
-        write_event.set();
         Self {
             data: UnsafeCell::new(value),
-            readers: Cell::new(0),
-            writer: Cell::new(false),
-            read_event,
-            write_event,
+            ownership: Cell::new(Ownership::Readers(0)),
+            readers: WaitList::new(),
+            writers: WaitList::new(),
         }
     }
 
     /// Wait until there are no readers or writers and then return a WriteRef
     /// that will allow mutable or immutable access as long as it is live.
     pub async fn lock_write(&self) -> Result<WriteRef<'_, T>, CanceledError> {
-        self.assert_valid();
-        let _wake_readers_on_cancel = scopeguard::guard((), |_| {
+        let available = || matches!(self.ownership.get(), Ownership::Readers(0));
+        if !available() {
             // A canceled writer may be the only task woken by WriteRef::drop.
-            if !self.writer.get() {
-                self.read_event.set();
-            }
-        });
-        while self.readers.get() > 0 || self.writer.get() {
-            self.write_event.wait().await?;
+            let wake_readers = scopeguard::guard((), |_| {
+                if matches!(self.ownership.get(), Ownership::Readers(_)) {
+                    self.readers.wake_all();
+                }
+            });
+            self.writers.wait_until(available).await?;
+            scopeguard::ScopeGuard::into_inner(wake_readers);
         }
-        self.assert_valid();
-        self.writer.set(true);
-        self.write_event.reset();
-        self.read_event.reset();
-        self.assert_valid();
+        self.ownership.set(Ownership::Writer);
         Ok(WriteRef { parent: self })
     }
 
@@ -79,21 +76,16 @@ impl<T> AsyncReaderWriterLock<T> {
     /// Multiple readers can hold `ReadRef` simultaneously, but no writer can
     /// acquire a `WriteRef` while any `ReadRef` exists.
     pub async fn lock_read(&self) -> Result<ReadRef<'_, T>, CanceledError> {
-        self.assert_valid();
-        while self.writer.get() {
-            self.read_event.wait().await?;
-        }
-        self.assert_valid();
-        self.readers.set(self.readers.get() + 1);
-        self.write_event.reset();
-        self.assert_valid();
+        self.readers
+            .wait_until(|| matches!(self.ownership.get(), Ownership::Readers(_)))
+            .await?;
+        let Ownership::Readers(count) = self.ownership.get() else {
+            unreachable!()
+        };
+        self.ownership.set(Ownership::Readers(
+            count.checked_add(1).expect("reader count overflow"),
+        ));
         Ok(ReadRef { parent: self })
-    }
-
-    fn assert_valid(&self) {
-        // either there is no writer (and any readers), or a writer and no
-        // readers
-        debug_assert!(!self.writer.get() || self.readers.get() == 0);
     }
 }
 
@@ -127,16 +119,10 @@ impl<T> DerefMut for WriteRef<'_, T> {
 impl<T> Drop for WriteRef<'_, T> {
     fn drop(&mut self) {
         let parent = self.parent;
-        parent.assert_valid();
-        parent.writer.set(false);
-        if parent.write_event.any_waiting() {
-            parent.write_event.set_wake_one();
-            parent.read_event.set_wake_n(0);
-        } else {
-            parent.write_event.set();
-            parent.read_event.set();
+        parent.ownership.set(Ownership::Readers(0));
+        if !parent.writers.wake_one() {
+            parent.readers.wake_all();
         }
-        parent.assert_valid();
     }
 }
 
@@ -173,13 +159,13 @@ impl<T> Deref for ReadRef<'_, T> {
 impl<T> Drop for ReadRef<'_, T> {
     fn drop(&mut self) {
         let parent = self.parent;
-        parent.assert_valid();
-        let readers = parent.readers.get() - 1;
-        parent.readers.set(readers);
-        if readers == 0 {
-            parent.write_event.set();
+        let Ownership::Readers(count) = parent.ownership.get() else {
+            unreachable!()
+        };
+        parent.ownership.set(Ownership::Readers(count - 1));
+        if count == 1 {
+            parent.writers.wake_all();
         }
-        parent.assert_valid();
     }
 }
 
@@ -207,9 +193,6 @@ mod test {
 
         let nested = assert_ready(lock.lock_read()).unwrap();
         assert_eq!(*nested, 0);
-        // Acquiring another read guard can wake the writer without granting it the lock.
-        assert!(poll_counted(writer.as_mut(), &wakes).is_pending());
-        wakes.0.store(0, Ordering::SeqCst);
         drop(nested);
         assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
         assert_eq!(*reader, 0);
@@ -257,6 +240,23 @@ mod test {
         *next = 5;
         drop(next);
         assert_eq!(*assert_ready(lock.lock_read()).unwrap(), 5);
+    }
+
+    #[crate::test]
+    async fn notified_writer_rechecks_ownership_after_another_reader_acquires() {
+        let lock = AsyncReaderWriterLock::new(0);
+        let first = assert_ready(lock.lock_write()).unwrap();
+        let wakes = Arc::new(WakeCount::default());
+        let mut writer = pin!(lock.lock_write());
+        assert!(poll_counted(writer.as_mut(), &wakes).is_pending());
+        drop(first);
+        assert_eq!(wakes.0.swap(0, Ordering::SeqCst), 1);
+
+        let reader = assert_ready(lock.lock_read()).unwrap();
+        assert!(poll_counted(writer.as_mut(), &wakes).is_pending());
+        drop(reader);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(assert_ready(writer).is_ok());
     }
 
     #[crate::test]

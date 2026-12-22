@@ -1,5 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
+
 //! TlsContext provides an option to create server context and
 //! then provides an asynchronous stream which implement TLS
 //! over the stream
@@ -11,9 +12,12 @@
 //!
 //! TODO: implement client authentication
 //!
+
 use crate::{Errno, OwnedFd, operations, tlsstream::TlsStream, tracing::Events};
 use kimojio_tls::{TlsServer, TlsServerError};
 use std::time::Instant;
+
+pub use kimojio_tls::{init_secure_heap, secure_heap_initialized};
 
 pub struct TlsContext {
     ssl_ctx: openssl::ssl::SslContext,

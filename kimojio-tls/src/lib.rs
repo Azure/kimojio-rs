@@ -1,5 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
+
 use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::os::raw::{c_char, c_int, c_ulong};
@@ -26,6 +27,8 @@ unsafe extern "C" {
     fn BIO_nwrite(bio: *mut ffi::BIO, buf: *mut *mut c_char, num: c_int) -> c_int;
     fn BIO_nread0(bio: *mut ffi::BIO, buf: *mut *mut c_char) -> c_int;
     fn BIO_nread(bio: *mut ffi::BIO, buf: *mut *mut c_char, num: c_int) -> c_int;
+    fn CRYPTO_secure_malloc_init(size: usize, min_size: usize) -> c_int;
+    fn CRYPTO_secure_malloc_initialized() -> c_int;
 }
 
 const SSL_ERROR_WANT_ASYNC: c_int = 9;
@@ -74,6 +77,32 @@ impl std::fmt::Display for TlsServerError {
             }
         }
     }
+}
+
+/// Initializes OpenSSL's process-wide secure heap.
+///
+/// Call this before creating an `SslContext`, loading private keys, or making
+/// other OpenSSL calls that allocate secrets. The heap cannot be reconfigured
+/// after initialization. Repeated calls are successful once the heap is
+/// initialized.
+pub fn init_secure_heap(size: usize, min_block_size: usize) -> Result<(), TlsServerError> {
+    if size == 0 || min_block_size == 0 {
+        return Err(TlsServerError::Errno(Errno::INVAL));
+    }
+    if secure_heap_initialized() {
+        return Ok(());
+    }
+
+    if unsafe { CRYPTO_secure_malloc_init(size, min_block_size) } == 1 {
+        Ok(())
+    } else {
+        Err(TlsServerError::TlsError(ErrorStack::get()))
+    }
+}
+
+/// Returns whether OpenSSL's secure heap has been initialized.
+pub fn secure_heap_initialized() -> bool {
+    unsafe { CRYPTO_secure_malloc_initialized() == 1 }
 }
 
 pub fn get_error_details(code: u64) -> (String, String, Option<String>) {
@@ -601,6 +630,21 @@ mod tests {
             Response::Success(amount) => assert_eq!(amount, expected),
             _ => panic!("expected success response"),
         }
+    }
+
+    #[test]
+    fn secure_heap_can_be_initialized_idempotently() {
+        init_secure_heap(1024 * 1024, 16).unwrap();
+        init_secure_heap(1024, 8).unwrap();
+        assert!(secure_heap_initialized());
+    }
+
+    #[test]
+    fn secure_heap_rejects_zero_sized_initialization() {
+        assert!(matches!(
+            init_secure_heap(0, 16),
+            Err(TlsServerError::Errno(Errno::INVAL))
+        ));
     }
 
     #[test]

@@ -5,6 +5,7 @@ A simple TLS echo server demonstrating the use of kimojio's async I/O capabiliti
 ## Features
 
 - **TLS 1.3**: Uses modern TLS 1.3 for secure communication
+- **OpenSSL Secure Heap**: Initializes OpenSSL's protected heap before loading the server private key
 - **Mutual Authentication**: Requires both server and client certificates
 - **Async I/O**: Built on kimojio's efficient io_uring-based async runtime
 - **Multiple Clients**: Handles multiple concurrent client connections
@@ -136,6 +137,7 @@ cargo run --release -p examples --bin tls-echo-server --features tls -- \
 The server will start and display:
 ```
 TLS Echo Server listening on 0.0.0.0:8443
+OpenSSL secure heap: 1048576 bytes
 Certificate: certs/server.crt
 Private key: certs/server.key
 CA certificate: certs/ca.crt
@@ -242,10 +244,11 @@ When a client connects, you'll see output like:
 The server demonstrates several key features of kimojio:
 
 1. **Async Socket Handling**: Uses `create_server_socket()` and `accept()` for non-blocking server operations
-2. **TLS Context**: Creates a `TlsContext` from OpenSSL's `SslAcceptor` with TLS 1.3 and mutual authentication
-3. **Stream Splitting**: Uses `split()` to separate read and write operations for cleaner code
-4. **Task Spawning**: Spawns independent tasks for each client connection using `spawn_task()`
-5. **Graceful Shutdown**: Properly shuts down TLS connections with `shutdown()` and `close()`
+2. **Secure Heap Initialization**: Calls `init_secure_heap()` before creating the `SslAcceptor` or loading the private key. The example reserves 1 MiB with 16-byte minimum blocks.
+3. **TLS Context**: Creates a `TlsContext` from OpenSSL's `SslAcceptor` with TLS 1.3 and mutual authentication
+4. **Stream Splitting**: Uses `split()` to separate read and write operations for cleaner code
+5. **Task Spawning**: Spawns independent tasks for each client connection using `spawn_task()`
+6. **Graceful Shutdown**: Properly shuts down TLS connections with `shutdown()` and `close()`
 
 ## Error Handling
 
@@ -266,6 +269,14 @@ If you see TLS handshake errors, ensure:
 - The client certificate is signed by the same CA
 - The certificate files are in PEM format
 - The certificates haven't expired
+
+### Secure Heap Initialization Failed
+
+Secure-heap initialization requires OpenSSL secure-memory support and enough
+locked-memory allowance for the requested heap. Confirm that the process can
+reserve the 1 MiB arena used by the example and check the host's locked-memory
+limits. The initialization call must also happen before any TLS context or
+private key is constructed.
 
 ### Port Already in Use
 

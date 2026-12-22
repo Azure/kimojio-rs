@@ -13,11 +13,14 @@ use kimojio::{
     AsyncStreamRead, AsyncStreamWrite,
     operations::{accept, spawn_task},
     socket_helpers::{create_server_socket, update_accept_socket},
-    tlscontext::TlsContext,
+    tlscontext::{TlsContext, init_secure_heap},
 };
 use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod, SslVerifyMode, SslVersion};
 use std::path::PathBuf;
 use std::rc::Rc;
+
+const SECURE_HEAP_SIZE: usize = 1024 * 1024;
+const SECURE_HEAP_MIN_BLOCK_SIZE: usize = 16;
 
 /// A TLS echo server demonstrating kimojio's async I/O with TLS 1.3
 #[derive(Parser, Debug)]
@@ -41,6 +44,11 @@ struct Args {
 }
 
 fn create_tls_context(cert_file: &str, key_file: &str, ca_cert_file: &str) -> Result<TlsContext> {
+    // Initialize the OpenSSL secure heap to hold secrets in
+    // an mlock-ed and dump-excluded memory region.
+    init_secure_heap(SECURE_HEAP_SIZE, SECURE_HEAP_MIN_BLOCK_SIZE)
+        .context("Failed to initialize OpenSSL secure heap")?;
+
     // Create an SSL acceptor with TLS 1.3
     let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())
         .context("Failed to create SSL acceptor")?;
@@ -147,6 +155,7 @@ async fn run_server(cert_file: String, key_file: String, ca_cert_file: String, p
         .unwrap_or_else(|e| panic!("Failed to create server socket on port {}: {:?}", port, e));
 
     println!("TLS Echo Server listening on 0.0.0.0:{}", port);
+    println!("OpenSSL secure heap: {} bytes", SECURE_HEAP_SIZE);
     println!("Certificate: {}", cert_file);
     println!("Private key: {}", key_file);
     println!("CA certificate: {}", ca_cert_file);
